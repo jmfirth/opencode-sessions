@@ -45,6 +45,7 @@ import { readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, join } from "node:path"
 import { envelope, expectsReply, provenance, type ExpectsReply } from "./lib/envelope.ts"
+import { COMPOSE_RPC, sendComposed, type ComposeInput } from "./lib/compose.ts"
 import { ago, basename, model as formatModel, where } from "./lib/format.ts"
 import { chooseModel, type CatalogModel } from "./lib/models.ts"
 import { NAMESPACE, PERMISSION, TOOL, toolID, type ToolName } from "./lib/names.ts"
@@ -78,6 +79,18 @@ interface PluginContext {
   readonly session: {
     create: (input: Record<string, unknown>) => Promise<{ id?: string; data?: { id?: string } }>
     synthetic: (input: Record<string, unknown>) => Promise<unknown>
+  }
+  /** Lets the TUI half call this one; absent on OpenCode versions without plugin RPC. */
+  readonly rpc?: {
+    register: (
+      definition: typeof COMPOSE_RPC,
+      handlers: {
+        compose: (
+          input: any,
+          call: { error: (type: "refused", message: string, data: Record<string, never>) => any },
+        ) => Promise<any>
+      },
+    ) => Promise<unknown>
   }
 }
 
@@ -264,6 +277,20 @@ export default {
       ) =>
       (draft: ToolDraft) =>
         draft.add({ ...tool, name, options: options(permission) })
+
+    await ctx.rpc?.register(COMPOSE_RPC, {
+      compose: (input: ComposeInput, call) =>
+        sendComposed(ctx, { find: named, synthetic: ctx.session.synthetic }, input).then(
+          () => ({}),
+          // Returned, not thrown, so the reason reaches the person who wrote the message.
+          (error: unknown) =>
+            call.error(
+              "refused",
+              (error as { message?: string } | undefined)?.message ?? "unknown error",
+              {},
+            ),
+        ),
+    })
 
     await ctx.tool.transform((tools: ToolDraft) => {
       add(TOOL.list, undefined, {

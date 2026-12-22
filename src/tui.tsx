@@ -6,15 +6,18 @@
  *
  *   /messages         pick a peer, then read that isolated two-way thread
  *                     (/peers is an alias — it answers "who could I talk to")
+ *                     and write to the peer from it (see lib/compose.ts)
  *   Messages sidebar  compact per-peer summary for the current session
  *
  * Everything is derived live from the current session's own messages —
  * inbound ones are synthetic messages tagged with this plugin's
  * metadata.source, outbound ones are completed sessions_send and
- * sessions_broadcast tool calls. Nothing extra is stored.
+ * sessions_broadcast tool calls. Messages written here are read back from the
+ * peer that received them. Nothing extra is stored.
  */
 import { createMemo, createResource, createSignal, For, Index, onCleanup, Show } from "solid-js"
 import type { Plugin } from "@opencode-ai/plugin/tui"
+import { COMPOSE_RPC, composedEntries, composeWith } from "./lib/compose.ts"
 import { basename, where } from "./lib/format.ts"
 import { fetchHistory, merge, type ListPage } from "./lib/history.ts"
 import { threads } from "./lib/threads.ts"
@@ -102,7 +105,21 @@ function ThreadView(props: { context: Context; sessionID: string; peerID: string
   const theme = props.context.theme
   // Re-derived from live session data, so the thread grows while it is open.
   const conversations = useConversations(props.context, () => props.sessionID)
-  const entries = createMemo(() => conversations().find((t) => t.peerID === props.peerID)?.entries ?? [])
+  // Messages composed here have no tool call in this session; the peer's copy is
+  // their record. Read when the view opens, which is also right after a send.
+  const [composed] = createResource(
+    () => props.peerID,
+    async (id) => {
+      const inbox = await props.context.client.session.inbox.list({ sessionID: id }).catch(() => [])
+      return composedEntries(props.sessionID, await history(props.context, id), inbox)
+    },
+  )
+  const entries = createMemo(() =>
+    [
+      ...(conversations().find((t) => t.peerID === props.peerID)?.entries ?? []),
+      ...(composed() ?? []),
+    ].toSorted((a, b) => a.time - b.time),
+  )
   const [peer] = createResource(
     () => props.peerID,
     (id) => props.context.data.session.get(id) ?? lookup(props.context, id),
@@ -118,6 +135,12 @@ function ThreadView(props: { context: Context; sessionID: string; peerID: string
   props.context.keymap.layer(() => ({
     mode: "modal",
     commands: [
+      {
+        bind: "c",
+        title: "Compose message",
+        group: "Messages",
+        run: () => void compose(props.context, props.sessionID, props.peerID),
+      },
       { bind: "up", title: "Scroll up", group: "Messages", run: () => scroller?.scrollBy(-1) },
       { bind: "down", title: "Scroll down", group: "Messages", run: () => scroller?.scrollBy(1) },
       {
@@ -148,7 +171,12 @@ function ThreadView(props: { context: Context; sessionID: string; peerID: string
         <text fg={theme.text.subdued} onMouseUp={back}>
           ‹ messages
         </text>
-        <text fg={theme.text.subdued}>↑↓ pgup pgdn scroll · end newest · esc close</text>
+        <text
+          fg={theme.text.subdued}
+          onMouseUp={() => void compose(props.context, props.sessionID, props.peerID)}
+        >
+          c compose · ↑↓ pgup pgdn scroll · end newest · esc close
+        </text>
       </box>
 
       <box flexDirection="column">
@@ -204,6 +232,37 @@ function ThreadView(props: { context: Context; sessionID: string; peerID: string
       </Show>
     </box>
   )
+}
+
+/** Writes one message to a peer, then returns to the thread — which shows it, if it was sent. */
+async function compose(context: Context, sessionID: string, peerID: string) {
+  const name = label(context, peerID, await lookup(context, peerID))
+  const sent = await composeWith({
+    ask: (draft) =>
+      context.ui.dialog.prompt({
+        title: `Message to ${name}`,
+        description: peerID,
+        placeholder: "Write a message",
+        value: draft,
+      }),
+    send: async (message) => {
+      // The copy of the plugin loaded for this session's directory holds its options and budgets.
+      const directory = (await lookup(context, sessionID))?.location?.directory
+      await context.client
+        .rpc(COMPOSE_RPC)
+        .compose({ sessionID, to: peerID, message }, directory ? { location: { directory } } : {})
+    },
+    failed: (error) =>
+      context.ui.toast.show({
+        title: "Message not sent",
+        message: (error as { message?: string } | undefined)?.message ?? "unknown error",
+        variant: "error",
+      }),
+  })
+  if (sent) context.ui.toast.show({ message: `Message queued for ${name}.`, variant: "success" })
+  const now = context.ui.router.current()
+  if (now.type !== "session" || now.sessionID !== sessionID) return
+  context.ui.dialog.show(() => <ThreadView context={context} sessionID={sessionID} peerID={peerID} />)
 }
 
 /** Peer picker: sessions this one has talked to first, then everyone reachable. */

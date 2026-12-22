@@ -116,6 +116,19 @@ shared flat id space, so neither core nor another plugin can collide with them.
 - **Messages sidebar** — per-peer summary for the current session, with a live
   running/idle dot. Click through to the thread. Toggle it from the command palette.
 
+Press **`c`** in a thread (or click the hint) to write to that session yourself. Enter
+queues the message, escape cancels, and an empty message sends nothing; if sending fails,
+the draft comes back for another try. The message goes out in the current session's name, so
+any answer arrives there, and it follows `accept` and shares the session's `send` rate limit with its
+model. Permission rules govern the model's tool calls and
+are not consulted for a message you send by hand.
+
+A composed message is not a tool call, so the current session's model does not know it was
+sent. The thread view reads it back from the recipient, marked as sent from the TUI — which
+records the route, not proof of who wrote it. The picker and sidebar count only messages
+found in the current session, so a session you have only written to by hand is listed under
+"Other sessions" until it answers.
+
 Threads are derived live from the session's own messages — inbound ones are synthetic
 messages tagged with sender provenance, outbound ones are completed `sessions_send` and
 `sessions_broadcast` calls. A failed, denied or rate-limited call sent nothing and is not
