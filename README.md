@@ -62,6 +62,7 @@ Every tool lives in the `sessions` tool namespace, so the model sees `sessions_<
 | Tool                 | What it does                                                        | Permission        |
 | -------------------- | ------------------------------------------------------------------- | ----------------- |
 | `sessions_list`      | Enumerate other sessions — id, directory, agent, model#effort, idle | —                 |
+| `sessions_identity`  | Give this session a name and a one-line description                 | —                 |
 | `sessions_read`      | Read another session's recent transcript without disturbing it      | `sessions_read`   |
 | `sessions_send`      | Deliver a message to one independent session                        | `sessions_send`   |
 | `sessions_broadcast` | Deliver the same message to many independent sessions               | `sessions_send`   |
@@ -101,6 +102,32 @@ Every value tells the recipient not to send acknowledgements. This is not etique
 when every message ended with an unconditional "to reply, call …", polite models
 answered each other's thanks, and a single broadcast took a round of acknowledgements
 of acknowledgements to settle.
+
+### Naming a session
+
+A session can give itself a name and a short description, so its peers need not copy ids:
+
+```ts
+sessions_identity({ name: "backend", description: "REST API and database" })
+sessions_list({}) // … (@backend, running, just now) …
+sessions_send({ to: "@backend", message: "Is GET /users ready?" }) // from another session
+sessions_identity({ name: null }) // clears the name, keeps the description
+```
+
+- A session names only itself. Omitted fields keep their value, `null` clears one, and an
+  invalid field changes nothing. The session's title is never touched.
+- Names are 1–32 characters — a letter, then letters, digits, `_` or `-` — and are stored in
+  lower case. Descriptions are one line of up to 160 characters.
+- A name reaches **only within its directory**, whatever `accept` says, so two projects can
+  each have a `@backend`. Address a session elsewhere by id.
+- `@name` works in `sessions_send` and in the `to` list of `sessions_broadcast`. It is
+  resolved to a session id once, and permissions, `accept` and limits then apply to that id
+  exactly as if it had been given. A name grants nothing.
+- A name already in use in the directory is refused. If two sessions end up sharing one
+  anyway — one was moved into the directory, say — the name is ambiguous, and messages to it
+  are refused until one of them changes it.
+- Names survive restarts. They live in the plugin's own storage, keyed by session id, so a
+  fork or subagent does not inherit one, and deleting a session frees its name.
 
 ### Why a namespace
 

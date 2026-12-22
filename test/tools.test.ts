@@ -11,10 +11,13 @@ import path from "node:path"
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { startedMetadata } from "../src/lib/ownership.ts"
 import type { SessionLike } from "../src/lib/types.ts"
+import { memoryStorage } from "./storage.ts"
 
 type Tool = {
   execute: (input: any, context: { sessionID: string; agent: string }) => Promise<{ content: string }>
 }
+
+const storage = memoryStorage()
 
 const state = {
   sessions: new Map<string, SessionLike>(),
@@ -80,6 +83,7 @@ beforeAll(async () => {
   resetBuckets = (await import("../src/lib/rate.ts")).resetBuckets
   await plugin.setup({
     options: { start: true },
+    storage,
     tool: {
       // Keyed as the model sees them: OpenCode prefixes the namespace.
       transform: (
@@ -115,6 +119,7 @@ const put = (session: SessionLike) => state.sessions.set(session.id, session)
 
 beforeEach(() => {
   resetBuckets()
+  storage.records.clear()
   state.sessions.clear()
   state.active = {}
   state.activeFails = false
@@ -315,5 +320,108 @@ describe("sessions_list", () => {
     const { content } = await run("sessions_list", {})
     expect(content).toMatch(/^ses_mine .*started by you/m)
     expect(content).not.toMatch(/ses_far/)
+  })
+})
+
+describe("session aliases", () => {
+  const near = { sessionID: "ses_near", agent: "build" }
+  const far = { sessionID: "ses_far", agent: "build" }
+  const name = (value: string, context = near) => run("sessions_identity", { name: value }, context)
+  const sentTo = () => state.synthetic.map((s) => s.sessionID)
+
+  it("changes only the named fields of the caller's own entry", async () => {
+    await run("sessions_identity", { name: "Backend", description: "REST API" }, near)
+    const { content } = await run("sessions_identity", { description: "Public API" }, near)
+    expect(content).toBe("This session is ses_near. Name: @backend. Description: Public API.")
+    await run("sessions_identity", { name: null }, near)
+    expect([...storage.records]).toEqual([["identity:ses_near", { description: "Public API" }]])
+    await run("sessions_identity", { description: null }, near)
+    expect(storage.records.size).toBe(0)
+  })
+
+  it("changes nothing when any field is invalid", async () => {
+    await name("backend")
+    await expect(run("sessions_identity", { name: "api", description: "two\nlines" }, near)).rejects.toThrow(
+      /invalid description/,
+    )
+    expect(storage.records.get("identity:ses_near")).toEqual({ name: "backend" })
+  })
+
+  it("lists the name and description beside the untouched title", async () => {
+    put({ id: "ses_near", title: "Fix users", location: { directory: "/w/one" } })
+    await run("sessions_identity", { name: "backend", description: "REST API" }, near)
+    await name("backend", far)
+    const { content } = await run("sessions_list", { all: true })
+    expect(content).toMatch(/^ses_near .*\(@backend, .*\) {2}Fix users\n {4}REST API$/m)
+    expect(content).toMatch(/^ses_far .*\(named backend, /m)
+  })
+
+  it("delivers to the id behind the name, in this directory only", async () => {
+    await name("backend")
+    await name("backend", far)
+    const { content } = await run("sessions_send", { to: "@Backend", message: "hi" })
+    expect(sentTo()).toEqual(["ses_near"])
+    expect(content).toMatch(/^Sent to ses_near \[/)
+  })
+
+  it("reaches a session beyond the listed 40", async () => {
+    for (let i = 0; i < 60; i++)
+      put({ id: `ses_n${i}`, location: { directory: "/w/one" }, time: { updated: 1000 + i } })
+    await name("backend")
+    expect((await run("sessions_list", {})).content).not.toMatch(/ses_near/)
+    await run("sessions_send", { to: "@backend", message: "hi" })
+    expect(sentTo()).toEqual(["ses_near"])
+  })
+
+  it("refuses a name in use, including when two sessions claim it at once", async () => {
+    const claims = await Promise.allSettled([name("backend"), name("BACKEND", me)])
+    expect(claims.map((c) => c.status)).toEqual(["fulfilled", "rejected"])
+    await expect(name("backend")).resolves.toBeDefined()
+  })
+
+  it("delivers to nobody when a name is ambiguous or unknown", async () => {
+    // As left by two plugin instances racing, or a session moved into the directory.
+    put({ id: "ses_twin", location: { directory: "/w/one" } })
+    storage.records.set("identity:ses_near", { name: "backend" })
+    storage.records.set("identity:ses_twin", { name: "backend" })
+    await name("elsewhere", far)
+    await expect(run("sessions_send", { to: "@backend", message: "hi" })).rejects.toThrow(
+      /ambiguous.*session id/,
+    )
+    await expect(run("sessions_send", { to: "@elsewhere", message: "hi" })).rejects.toThrow(
+      /^no session in this directory is named @elsewhere — address it by session id$/,
+    )
+    expect(state.synthetic).toEqual([])
+  })
+
+  it("frees the name of a deleted session and gives a fork none", async () => {
+    await name("backend")
+    put({ id: "ses_fork", location: { directory: "/w/one" }, fork: { sessionID: "ses_near" } })
+    state.sessions.delete("ses_near")
+    await expect(run("sessions_send", { to: "@backend", message: "hi" })).rejects.toThrow(/no session/)
+    expect(storage.records.size).toBe(0)
+    await name("backend", { sessionID: "ses_fork", agent: "build" })
+    await run("sessions_send", { to: "@backend", message: "hi" })
+    expect(sentTo()).toEqual(["ses_fork"])
+  })
+
+  it("applies the send rate limit to names and refuses the caller's own", async () => {
+    await name("backend")
+    await name("me", me)
+    await expect(run("sessions_send", { to: "@me", message: "hi" })).rejects.toThrow(/current session/)
+    for (let i = 0; i < 20; i++) await run("sessions_send", { to: "@backend", message: "hi" })
+    await expect(run("sessions_send", { to: "@backend", message: "hi" })).rejects.toThrow(/rate limited/)
+    expect(state.synthetic).toHaveLength(20)
+  })
+
+  it("broadcasts once to a recipient given by both id and name", async () => {
+    await name("backend")
+    const { content } = await run("sessions_broadcast", {
+      to: ["ses_near", "@backend", "@ghost"],
+      message: "hi",
+    })
+    expect(sentTo()).toEqual(["ses_near"])
+    expect(content.match(/^ses_near /gm)).toHaveLength(1)
+    expect(content).toMatch(/^@ghost — failed: no session in this directory is named @ghost/m)
   })
 })

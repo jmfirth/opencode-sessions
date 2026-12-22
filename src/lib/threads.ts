@@ -9,6 +9,7 @@
  * source tag have ever had is recognised, because history is durable.
  */
 import { isMessageSource, unwrap } from "./envelope.ts"
+import { isAlias } from "./identity.ts"
 import { BROADCAST_TOOL_IDS, SEND_TOOL_IDS } from "./names.ts"
 
 export type Direction = "in" | "out"
@@ -57,6 +58,16 @@ function resultText(state: ToolPart["state"]): string | undefined {
   return undefined
 }
 
+/**
+ * Who a send reached. One addressed by `@name` is threaded under the id its
+ * result reports: the name may since have moved to another session.
+ */
+function sentTo(state: ToolPart["state"]): string | undefined {
+  const to = state?.input?.to
+  if (typeof to !== "string" || !to) return undefined
+  return isAlias(to) ? /^Sent to (\S+) \[/.exec(resultText(state) ?? "")?.[1] : to
+}
+
 /** A broadcast result line per recipient: `<id> [where] — sent`, or "— delivered" in older history. */
 const REACHED = /^(\S+)(?: \[[^\]]*\])? — (?:sent|delivered)$/gm
 
@@ -70,7 +81,7 @@ function reached(state: ToolPart["state"]): string[] {
   if (text !== undefined && /^Broadcast/m.test(text))
     return [...text.matchAll(REACHED)].map((m) => m[1] as string)
   return Array.isArray(state?.input?.to)
-    ? state.input.to.filter((to): to is string => typeof to === "string" && to.length > 0)
+    ? state.input.to.filter((to): to is string => typeof to === "string" && to.length > 0 && !isAlias(to))
     : []
 }
 
@@ -103,7 +114,8 @@ export function threads(messages: readonly unknown[] | undefined): Thread[] {
         const input = part.state?.input
         const text = String(input?.message ?? "").trim()
         if (SEND_TOOL_IDS.includes(part.name ?? "")) {
-          if (typeof input?.to === "string" && input.to) add(input.to, { direction: "out", text, time })
+          const to = sentTo(part.state)
+          if (to) add(to, { direction: "out", text, time })
         } else if (BROADCAST_TOOL_IDS.includes(part.name ?? "")) {
           for (const to of new Set(reached(part.state))) add(to, { direction: "out", text, time })
         }

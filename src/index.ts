@@ -6,6 +6,7 @@
  * start and clean up sessions of its own:
  *
  *   sessions_list       — enumerate other sessions
+ *   sessions_identity   — give this session a name and description
  *   sessions_read       — read another session's recent conversation
  *   sessions_send       — deliver a message to another session
  *   sessions_broadcast  — deliver the same message to several sessions
@@ -46,12 +47,25 @@ import { homedir } from "node:os"
 import { isAbsolute, join } from "node:path"
 import { envelope, expectsReply, provenance, type ExpectsReply } from "./lib/envelope.ts"
 import { ago, basename, model as formatModel, where } from "./lib/format.ts"
+import {
+  applyIdentity,
+  DESCRIPTION_CHARS,
+  holders,
+  isAlias,
+  readIdentities,
+  readIdentity,
+  resolveAlias,
+  writeIdentity,
+  type Identity,
+  type IdentityInput,
+} from "./lib/identity.ts"
 import { chooseModel, type CatalogModel } from "./lib/models.ts"
 import { NAMESPACE, PERMISSION, TOOL, toolID, type ToolName } from "./lib/names.ts"
 import { startedBy, startedMetadata } from "./lib/ownership.ts"
 import { collectPages } from "./lib/paging.ts"
 import { assertDeliverable, assertReadable, policy } from "./lib/policy.ts"
 import { rateLimit } from "./lib/rate.ts"
+import { serial, type Storage } from "./lib/store.ts"
 import { render } from "./lib/transcript.ts"
 import type { SenderContext, SessionLike } from "./lib/types.ts"
 
@@ -79,6 +93,8 @@ interface PluginContext {
     create: (input: Record<string, unknown>) => Promise<{ id?: string; data?: { id?: string } }>
     synthetic: (input: Record<string, unknown>) => Promise<unknown>
   }
+  /** Absent on OpenCode versions that predate plugin storage; only aliases need it. */
+  readonly storage?: Storage
 }
 
 const SERVICE = join(
@@ -87,13 +103,14 @@ const SERVICE = join(
   "service.json",
 )
 
-/** A broadcast recipient, or a placeholder for an id that matched no session. */
-type BroadcastTarget = SessionLike & { readonly missing?: boolean }
+/** A broadcast recipient, or a placeholder for one that matched no session, saying why. */
+type BroadcastTarget = SessionLike & { readonly missing?: string }
 
 const SESSION_LIMIT = 40
 const TOTAL_CHARS = 12_000
 
 const LIST = toolID(TOOL.list)
+const IDENTITY = toolID(TOOL.identity)
 const READ = toolID(TOOL.read)
 const SEND = toolID(TOOL.send)
 const BROADCAST = toolID(TOOL.broadcast)
@@ -190,6 +207,26 @@ const named = (id: string) =>
     throw error
   })
 
+/** A session by id, or undefined only when the service says it does not exist. */
+const existing = (id: string) =>
+  session(id).catch((error: unknown) => {
+    if ((error as { message?: string } | undefined)?.message === "no such session") return undefined
+    throw error
+  })
+
+/** Storage for aliases, or an error naming what is missing. */
+function storage(ctx: PluginContext): Storage {
+  if (!ctx.storage)
+    throw new Error(
+      "this OpenCode version has no plugin storage, so sessions cannot be named — use session ids",
+    )
+  return ctx.storage
+}
+
+/** Resolves `@name` in the caller's directory; anything else is a session id. */
+const recipientOf = (ctx: PluginContext, self: SessionLike, to: string) =>
+  isAlias(to) ? resolveAlias(storage(ctx), self.location?.directory, to, existing) : named(to)
+
 // `/api/session/active` returns { data: { [sessionID]: { type: "running" } } }.
 const active = (): Promise<Record<string, unknown>> =>
   api("/api/session/active").then((body) => body.data ?? {})
@@ -256,6 +293,8 @@ function delivered(interrupt: boolean, mode: ExpectsReply) {
 export default {
   id: "opencode-sessions",
   setup: async (ctx: PluginContext) => {
+    const claiming = serial()
+
     const add =
       (
         name: ToolName,
@@ -271,8 +310,10 @@ export default {
           "List other OpenCode sessions available for cross-session communication. Returns each " +
           "session's id, directory, agent, model and effort level (provider/model#effort), how long since it " +
           'was last active, whether it is running right now, and "started by you" for sessions this ' +
-          `one started with ${START} — the only ones ${DELETE} will delete. Titles are ` +
-          "auto-generated and often duplicated, so always address a session by id.",
+          `one started with ${START} — the only ones ${DELETE} will delete. A session ` +
+          `that named itself with ${IDENTITY} shows its @name and description; "named x" without the @ is ` +
+          "in another directory, where the name does not reach. Titles are auto-generated and often " +
+          "duplicated, so address a session by id or @name.",
         input: {
           type: "object",
           properties: {
@@ -286,7 +327,13 @@ export default {
           },
         },
         execute: async (input: { all?: boolean }, context: SenderContext) => {
-          const [self, all, now] = await Promise.all([caller(context), sessions(), running()])
+          const [self, all, now, identities] = await Promise.all([
+            caller(context),
+            sessions(),
+            running(),
+            // For display only, like running(): without names the list is still the list.
+            ctx.storage ? readIdentities(ctx.storage).catch(() => new Map<string, Identity>()) : undefined,
+          ])
 
           const matched = all
             .filter((s: SessionLike) => s.id !== self.id)
@@ -307,19 +354,71 @@ export default {
             }
 
           const lines = peers.map((s: SessionLike) => {
+            const { name, description } = identities?.get(s.id) ?? {}
+            const here = s.location?.directory === self.location?.directory
             const tags = [
+              name ? (here ? `@${name}` : `named ${name}`) : "",
               now[s.id] ? "running" : "",
               s.parentID ? "subagent" : "",
               startedBy(s) === self.id ? "started by you" : "",
               ago(s.time?.updated),
             ].filter(Boolean)
-            return `${s.id}  [${where(s)}] (${tags.join(", ")})  ${s.title ?? ""}`
+            return `${s.id}  [${where(s)}] (${tags.join(", ")})  ${s.title ?? ""}${description ? `\n    ${description}` : ""}`
           })
 
           const hidden = matched.length - peers.length
           if (hidden > 0)
             lines.push(`(${hidden} more not shown — the ${SESSION_LIMIT} most recently active are listed)`)
           return { content: lines.join("\n") }
+        },
+      })(tools)
+
+      add(TOOL.identity, undefined, {
+        description:
+          "Give this session a name and a short description, so other sessions in the same directory can " +
+          `find it in ${LIST} and message it as @name. It changes only this session's own entry, never its ` +
+          "title. Omitted fields keep their value; null clears one. A name already used by another " +
+          "session in this directory is refused.",
+        input: {
+          type: "object",
+          properties: {
+            name: {
+              type: ["string", "null"],
+              description:
+                'Short name such as "backend": a letter, then letters, digits, "_" or "-", at most 32 ' +
+                "characters. Stored in lower case.",
+            },
+            description: {
+              type: ["string", "null"],
+              description: `What this session works on, in one line of at most ${DESCRIPTION_CHARS} characters.`,
+            },
+          },
+        },
+        execute: async (input: IdentityInput, context: SenderContext) => {
+          const store = storage(ctx)
+          // One claim at a time: two sessions asking for the same name at once
+          // must not both read it as free.
+          const identity = await claiming(async () => {
+            const [self, current] = await Promise.all([
+              caller(context),
+              readIdentity(store, context.sessionID),
+            ])
+            const next = applyIdentity(current, input)
+            if (typeof input.name === "string" && next.name) {
+              const others = await holders(store, self.location?.directory, next.name, existing)
+              if (others.some((s) => s.id !== self.id))
+                throw new Error(
+                  `@${next.name} is already used by another session in this directory — nothing was changed`,
+                )
+            }
+            await writeIdentity(store, self.id, next)
+            return next
+          })
+          return {
+            content:
+              `This session is ${context.sessionID}. Name: ${identity.name ? `@${identity.name}` : "none"}. ` +
+              `Description: ${identity.description ?? "none"}.`,
+          }
         },
       })(tools)
 
@@ -387,7 +486,10 @@ export default {
         input: {
           type: "object",
           properties: {
-            to: { type: "string", description: `Target session id, from ${LIST}.` },
+            to: {
+              type: "string",
+              description: `Target session id, or the @name of a session in this directory, from ${LIST}.`,
+            },
             message: {
               type: "string",
               description:
@@ -408,13 +510,17 @@ export default {
 
           const interrupt = input.interrupt === true
           const mode = expectsReply(input.expects_reply)
-          const [self, recipient] = await Promise.all([caller(context), named(input.to)])
+          const self = await caller(context)
+          // Resolved once: everything below uses the id, so a rename from here
+          // on cannot redirect the message.
+          const recipient = await recipientOf(ctx, self, input.to)
+          if (recipient.id === self.id) throw new Error(`${SEND} cannot target the current session`)
           assertDeliverable(ctx, self, recipient)
           rateLimit(ctx, "send", context.sessionID)
           const from = basename(self.location?.directory ?? "")
 
           await ctx.session.synthetic({
-            sessionID: input.to,
+            sessionID: recipient.id,
             description: `Message from ${from}/${context.agent}`,
             delivery: interrupt ? "steer" : "queue",
             resume: true,
@@ -423,7 +529,7 @@ export default {
           })
 
           return {
-            content: `Sent to ${input.to} [${where(recipient)}]. ${delivered(interrupt, mode)}`,
+            content: `Sent to ${recipient.id} [${where(recipient)}]. ${delivered(interrupt, mode)}`,
           }
         },
       })(tools)
@@ -442,7 +548,7 @@ export default {
             to: {
               type: "array",
               items: { type: "string" },
-              description: `Session ids to message, from ${LIST}.`,
+              description: `Session ids, or @names of sessions in this directory, from ${LIST}.`,
             },
             all: {
               type: "boolean",
@@ -468,7 +574,7 @@ export default {
           // Reaching everyone must be a decision, not the default of a forgotten `to`.
           if (!input.to?.length && input.all !== true)
             throw new Error(
-              `${BROADCAST} needs recipients: name them in \`to\` (ids from ${LIST}), or pass all=true ` +
+              `${BROADCAST} needs recipients: name them in \`to\` (ids or @names from ${LIST}), or pass all=true ` +
                 "to reach every top-level session in this directory.",
             )
 
@@ -476,18 +582,24 @@ export default {
           const mode = expectsReply(input.expects_reply)
           const self = await caller(context)
 
-          const targets: BroadcastTarget[] = (
+          const matched: BroadcastTarget[] = (
             input.to?.length
               ? await Promise.all(
-                  // Each named recipient once, however often it was listed.
-                  [...new Set(input.to)].map((id) =>
-                    session(id).catch((): BroadcastTarget => ({ id, missing: true })),
+                  [...new Set(input.to)].map((to) =>
+                    isAlias(to)
+                      ? recipientOf(ctx, self, to).catch((error: unknown): BroadcastTarget => ({
+                          id: to,
+                          missing: `failed: ${(error as { message?: string } | undefined)?.message ?? "unknown error"}`,
+                        }))
+                      : session(to).catch((): BroadcastTarget => ({ id: to, missing: "no such session" })),
                   ),
                 )
               : (await sessions()).filter(
                   (s: SessionLike) => !s.parentID && s.location?.directory === self.location?.directory,
                 )
           ).filter((s: BroadcastTarget) => s.id !== self.id)
+          // Each recipient once, however often it was listed or by which address.
+          const targets = [...new Map(matched.map((s) => [s.id, s])).values()]
 
           if (targets.length === 0) return { content: "No recipients matched — nothing was sent." }
 
@@ -501,7 +613,7 @@ export default {
           const from = basename(self.location?.directory ?? "")
           const results = await Promise.all(
             targets.map(async (target: BroadcastTarget) => {
-              if (target.missing) return `${target.id} — no such session`
+              if (target.missing) return `${target.id} — ${target.missing}`
               try {
                 assertDeliverable(ctx, self, target)
                 await ctx.session.synthetic({

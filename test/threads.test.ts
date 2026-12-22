@@ -38,6 +38,23 @@ const broadcast = (input: Record<string, unknown>, result: string) => ({
   ],
 })
 
+/** A completed send addressed by name, with the given result text. */
+const named = (result?: string) => ({
+  type: "assistant",
+  time: { created: 5 },
+  content: [
+    {
+      type: "tool",
+      name: "sessions_send",
+      state: {
+        status: "completed",
+        input: { to: "@backend", message: "hi" },
+        ...(result ? { content: [{ type: "text", text: result }] } : {}),
+      },
+    },
+  ],
+})
+
 describe("threads", () => {
   it("returns nothing for empty or missing input", () => {
     expect(threads([])).toEqual([])
@@ -57,6 +74,13 @@ describe("threads", () => {
     expect(threads([outbound("ses_b", "  ping  ", 20)])).toEqual([
       { peerID: "ses_b", entries: [{ direction: "out", text: "ping", time: 20 }] },
     ])
+  })
+
+  it("threads a send addressed by name under the id its result reports", () => {
+    expect(threads([named("Sent to ses_b [one · build]. It is in that session's inbox.")])).toEqual([
+      { peerID: "ses_b", entries: [{ direction: "out", text: "hi", time: 5 }] },
+    ])
+    expect(threads([named()])).toEqual([])
   })
 
   it("interleaves both directions oldest-first within a thread", () => {

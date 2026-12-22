@@ -16,6 +16,7 @@ export const NAMESPACE = "sessions"
 
 export const TOOL = {
   list: "list",
+  identity: "identity",
   read: "read",
   send: "send",
   broadcast: "broadcast",
