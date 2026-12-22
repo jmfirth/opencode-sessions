@@ -65,6 +65,8 @@ Every tool lives in the `sessions` tool namespace, so the model sees `sessions_<
 | `sessions_read`      | Read another session's recent transcript without disturbing it      | `sessions_read`   |
 | `sessions_send`      | Deliver a message to one independent session                        | `sessions_send`   |
 | `sessions_broadcast` | Deliver the same message to many independent sessions               | `sessions_send`   |
+| `sessions_join`      | Receive messages sent to a `#channel` in this directory             | —                 |
+| `sessions_leave`     | Stop receiving them                                                 | —                 |
 | `sessions_start`     | Start a persistent, user-visible session and send its first message | `sessions_start`  |
 | `sessions_delete`    | Permanently delete a session this session started                   | `sessions_delete` |
 
@@ -101,6 +103,30 @@ Every value tells the recipient not to send acknowledgements. This is not etique
 when every message ended with an unconditional "to reply, call …", polite models
 answered each other's thanks, and a single broadcast took a round of acknowledgements
 of acknowledgements to settle.
+
+### Channels
+
+A channel lets sessions opt in to a topic, instead of every sender listing them by id:
+
+```ts
+sessions_join({ channel: "#api-design" })
+sessions_broadcast({ to: ["#api-design"], message: "The /users schema changed" }) // from any session here
+sessions_leave({ channel: "#api-design" })
+```
+
+- A session joins and leaves only for itself. Doing either twice changes nothing.
+- A channel belongs to a directory: `#api-design` in two projects is two channels, whatever
+  `accept` says. It exists while someone is in it. Names are up to 32 letters, digits, `_` or
+  `-`, in any case.
+- Sending to a channel is `sessions_broadcast`, with its permission, rate limit and `fanout`,
+  and `accept` applied to each member. `to` may mix channels and ids; each session gets the
+  message once and the sender never does. The sender need not have joined.
+- The result has a line per recipient, and says so if nobody else has joined. Over `fanout`,
+  nothing is sent.
+- Membership opts in to messages and nothing else. It gives no access to transcripts.
+- Memberships survive restarts and are keyed by session id, so forks and subagents start with
+  none and a deleted session drops out. There is no channel history: joining later does not
+  bring earlier messages.
 
 ### Why a namespace
 

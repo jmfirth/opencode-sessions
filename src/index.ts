@@ -9,6 +9,8 @@
  *   sessions_read       — read another session's recent conversation
  *   sessions_send       — deliver a message to another session
  *   sessions_broadcast  — deliver the same message to several sessions
+ *   sessions_join       — receive broadcasts to a #channel in this directory
+ *   sessions_leave      — stop receiving them
  *   sessions_start      — start an independent top-level session   (start: true)
  *   sessions_delete     — delete a session this one started        (start: true)
  *
@@ -44,6 +46,7 @@
 import { readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, join } from "node:path"
+import { isChannel, members, parseChannel, readMemberships, setMembership } from "./lib/channels.ts"
 import { envelope, expectsReply, provenance, type ExpectsReply } from "./lib/envelope.ts"
 import { ago, basename, model as formatModel, where } from "./lib/format.ts"
 import { chooseModel, type CatalogModel } from "./lib/models.ts"
@@ -52,6 +55,7 @@ import { startedBy, startedMetadata } from "./lib/ownership.ts"
 import { collectPages } from "./lib/paging.ts"
 import { assertDeliverable, assertReadable, policy } from "./lib/policy.ts"
 import { rateLimit } from "./lib/rate.ts"
+import { serial, type Storage } from "./lib/store.ts"
 import { render } from "./lib/transcript.ts"
 import type { SenderContext, SessionLike } from "./lib/types.ts"
 
@@ -79,6 +83,8 @@ interface PluginContext {
     create: (input: Record<string, unknown>) => Promise<{ id?: string; data?: { id?: string } }>
     synthetic: (input: Record<string, unknown>) => Promise<unknown>
   }
+  /** Absent on OpenCode versions that predate plugin storage; only channels need it. */
+  readonly storage?: Storage
 }
 
 const SERVICE = join(
@@ -87,8 +93,8 @@ const SERVICE = join(
   "service.json",
 )
 
-/** A broadcast recipient, or a placeholder for an id that matched no session. */
-type BroadcastTarget = SessionLike & { readonly missing?: boolean }
+/** A broadcast recipient, or a placeholder for one that matched no session, saying why. */
+type BroadcastTarget = SessionLike & { readonly missing?: string }
 
 const SESSION_LIMIT = 40
 const TOTAL_CHARS = 12_000
@@ -97,6 +103,7 @@ const LIST = toolID(TOOL.list)
 const READ = toolID(TOOL.read)
 const SEND = toolID(TOOL.send)
 const BROADCAST = toolID(TOOL.broadcast)
+const JOIN = toolID(TOOL.join)
 const START = toolID(TOOL.start)
 const DELETE = toolID(TOOL.delete)
 
@@ -190,6 +197,36 @@ const named = (id: string) =>
     throw error
   })
 
+/** A session by id, or undefined only when the service says it does not exist. */
+const existing = (id: string) =>
+  session(id).catch((error: unknown) => {
+    if ((error as { message?: string } | undefined)?.message === "no such session") return undefined
+    throw error
+  })
+
+/** Storage for channel memberships, or an error naming what is missing. */
+function storage(ctx: PluginContext): Storage {
+  if (!ctx.storage)
+    throw new Error("this OpenCode version has no plugin storage, so channels are unavailable")
+  return ctx.storage
+}
+
+/** A channel's members other than the sender, or a placeholder saying why there are none. */
+async function channelTargets(ctx: PluginContext, self: SessionLike, to: string): Promise<BroadcastTarget[]> {
+  try {
+    const found = await members(storage(ctx), self.location?.directory, parseChannel(to), existing)
+    const others = found.filter((s) => s.id !== self.id)
+    return others.length > 0 ? others : [{ id: to, missing: "no other session has joined" }]
+  } catch (error: unknown) {
+    return [
+      {
+        id: to,
+        missing: `failed: ${(error as { message?: string } | undefined)?.message ?? "unknown error"}`,
+      },
+    ]
+  }
+}
+
 // `/api/session/active` returns { data: { [sessionID]: { type: "running" } } }.
 const active = (): Promise<Record<string, unknown>> =>
   api("/api/session/active").then((body) => body.data ?? {})
@@ -256,6 +293,9 @@ function delivered(interrupt: boolean, mode: ExpectsReply) {
 export default {
   id: "opencode-sessions",
   setup: async (ctx: PluginContext) => {
+    // A membership change reads the record it rewrites, so changes take turns.
+    const changing = serial()
+
     const add =
       (
         name: ToolName,
@@ -271,7 +311,8 @@ export default {
           "List other OpenCode sessions available for cross-session communication. Returns each " +
           "session's id, directory, agent, model and effort level (provider/model#effort), how long since it " +
           'was last active, whether it is running right now, and "started by you" for sessions this ' +
-          `one started with ${START} — the only ones ${DELETE} will delete. Titles are ` +
+          `one started with ${START} — the only ones ${DELETE} will delete. A session in this ` +
+          "directory also shows the #channels it has joined. Titles are " +
           "auto-generated and often duplicated, so always address a session by id.",
         input: {
           type: "object",
@@ -286,7 +327,15 @@ export default {
           },
         },
         execute: async (input: { all?: boolean }, context: SenderContext) => {
-          const [self, all, now] = await Promise.all([caller(context), sessions(), running()])
+          const [self, all, now, channels] = await Promise.all([
+            caller(context),
+            sessions(),
+            running(),
+            // For display only, like running(): without channels the list is still the list.
+            ctx.storage
+              ? readMemberships(ctx.storage).catch(() => new Map<string, readonly string[]>())
+              : undefined,
+          ])
 
           const matched = all
             .filter((s: SessionLike) => s.id !== self.id)
@@ -311,6 +360,9 @@ export default {
               now[s.id] ? "running" : "",
               s.parentID ? "subagent" : "",
               startedBy(s) === self.id ? "started by you" : "",
+              ...(s.location?.directory === self.location?.directory
+                ? (channels?.get(s.id) ?? []).map((name) => `#${name}`)
+                : []),
               ago(s.time?.updated),
             ].filter(Boolean)
             return `${s.id}  [${where(s)}] (${tags.join(", ")})  ${s.title ?? ""}`
@@ -430,7 +482,8 @@ export default {
 
       add(TOOL.broadcast, PERMISSION.send, {
         description:
-          "Send the same message to several sessions at once. Name the recipients in `to`, or pass " +
+          "Send the same message to several sessions at once. Name the recipients in `to` — session ids, " +
+          `or a #channel for every other session in this directory that joined it with ${JOIN} — or pass ` +
           "all=true to reach every top-level session in this directory; one of the two is required. " +
           "Each recipient handles it independently, is shown whether you expect a reply, and any " +
           `replies arrive here as separate messages. Prefer ${SEND} for a single target, and ` +
@@ -442,7 +495,7 @@ export default {
             to: {
               type: "array",
               items: { type: "string" },
-              description: `Session ids to message, from ${LIST}.`,
+              description: `Session ids and #channels to message, from ${LIST}.`,
             },
             all: {
               type: "boolean",
@@ -468,7 +521,7 @@ export default {
           // Reaching everyone must be a decision, not the default of a forgotten `to`.
           if (!input.to?.length && input.all !== true)
             throw new Error(
-              `${BROADCAST} needs recipients: name them in \`to\` (ids from ${LIST}), or pass all=true ` +
+              `${BROADCAST} needs recipients: name them in \`to\` (ids or #channels from ${LIST}), or pass all=true ` +
                 "to reach every top-level session in this directory.",
             )
 
@@ -476,18 +529,26 @@ export default {
           const mode = expectsReply(input.expects_reply)
           const self = await caller(context)
 
-          const targets: BroadcastTarget[] = (
+          const matched: BroadcastTarget[] = (
             input.to?.length
-              ? await Promise.all(
-                  // Each named recipient once, however often it was listed.
-                  [...new Set(input.to)].map((id) =>
-                    session(id).catch((): BroadcastTarget => ({ id, missing: true })),
-                  ),
-                )
+              ? (
+                  await Promise.all(
+                    [...new Set(input.to)].map((to): Promise<BroadcastTarget[]> =>
+                      isChannel(to)
+                        ? channelTargets(ctx, self, to)
+                        : session(to).then(
+                            (found) => [found],
+                            () => [{ id: to, missing: "no such session" }],
+                          ),
+                    ),
+                  )
+                ).flat()
               : (await sessions()).filter(
                   (s: SessionLike) => !s.parentID && s.location?.directory === self.location?.directory,
                 )
           ).filter((s: BroadcastTarget) => s.id !== self.id)
+          // Each recipient once, however many channels or listings it matched.
+          const targets = [...new Map(matched.map((s) => [s.id, s])).values()]
 
           if (targets.length === 0) return { content: "No recipients matched — nothing was sent." }
 
@@ -501,7 +562,7 @@ export default {
           const from = basename(self.location?.directory ?? "")
           const results = await Promise.all(
             targets.map(async (target: BroadcastTarget) => {
-              if (target.missing) return `${target.id} — no such session`
+              if (target.missing) return `${target.id} — ${target.missing}`
               try {
                 assertDeliverable(ctx, self, target)
                 await ctx.session.synthetic({
@@ -527,6 +588,45 @@ export default {
             ].join("\n"),
           }
         },
+      })(tools)
+
+      const membership = (member: boolean) => async (input: { channel: string }, context: SenderContext) => {
+        const store = storage(ctx)
+        const channel = parseChannel(input.channel)
+        const self = await caller(context)
+        const now = await changing(() => setMembership(store, self.id, channel, member))
+        return {
+          content:
+            `${member ? "Joined" : "Not in"} #${channel} in ${self.location?.directory ?? "this directory"}. ` +
+            `This session's channels: ${now.map((name) => `#${name}`).join(", ") || "none"}.`,
+        }
+      }
+      const CHANNEL_INPUT = {
+        type: "object",
+        properties: {
+          channel: {
+            type: "string",
+            description: 'Channel name such as "#api-design": letters, digits, "_" or "-", at most 32.',
+          },
+        },
+        required: ["channel"],
+      }
+
+      add(TOOL.join, undefined, {
+        description:
+          "Join a channel, so this session receives messages other sessions in the same directory send to " +
+          `it with ${BROADCAST} to=["#name"]. A channel exists while anyone is in it. Joining only opts in ` +
+          "to messages; it gives no access to other members' transcripts. Joining twice changes nothing.",
+        input: CHANNEL_INPUT,
+        execute: membership(true),
+      })(tools)
+
+      add(TOOL.leave, undefined, {
+        description:
+          "Leave a channel, so messages sent to it from now on no longer reach this session. Leaving one it " +
+          "is not in changes nothing.",
+        input: CHANNEL_INPUT,
+        execute: membership(false),
       })(tools)
 
       if (!policy(ctx).start) return

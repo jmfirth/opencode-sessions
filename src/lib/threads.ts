@@ -8,6 +8,7 @@
  * halves of the plugin can derive the same view. Every name the tools and the
  * source tag have ever had is recognised, because history is durable.
  */
+import { isChannel } from "./channels.ts"
 import { isMessageSource, unwrap } from "./envelope.ts"
 import { BROADCAST_TOOL_IDS, SEND_TOOL_IDS } from "./names.ts"
 
@@ -70,7 +71,7 @@ function reached(state: ToolPart["state"]): string[] {
   if (text !== undefined && /^Broadcast/m.test(text))
     return [...text.matchAll(REACHED)].map((m) => m[1] as string)
   return Array.isArray(state?.input?.to)
-    ? state.input.to.filter((to): to is string => typeof to === "string" && to.length > 0)
+    ? state.input.to.filter((to): to is string => typeof to === "string" && to.length > 0 && !isChannel(to))
     : []
 }
 

@@ -11,10 +11,13 @@ import path from "node:path"
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { startedMetadata } from "../src/lib/ownership.ts"
 import type { SessionLike } from "../src/lib/types.ts"
+import { memoryStorage } from "./storage.ts"
 
 type Tool = {
   execute: (input: any, context: { sessionID: string; agent: string }) => Promise<{ content: string }>
 }
+
+const storage = memoryStorage()
 
 const state = {
   sessions: new Map<string, SessionLike>(),
@@ -80,6 +83,7 @@ beforeAll(async () => {
   resetBuckets = (await import("../src/lib/rate.ts")).resetBuckets
   await plugin.setup({
     options: { start: true },
+    storage,
     tool: {
       // Keyed as the model sees them: OpenCode prefixes the namespace.
       transform: (
@@ -115,6 +119,7 @@ const put = (session: SessionLike) => state.sessions.set(session.id, session)
 
 beforeEach(() => {
   resetBuckets()
+  storage.records.clear()
   state.sessions.clear()
   state.active = {}
   state.activeFails = false
@@ -315,5 +320,71 @@ describe("sessions_list", () => {
     const { content } = await run("sessions_list", {})
     expect(content).toMatch(/^ses_mine .*started by you/m)
     expect(content).not.toMatch(/ses_far/)
+  })
+})
+
+const as = (sessionID: string) => ({ sessionID, agent: "build" })
+
+describe("channels", () => {
+  const join = (id: string, channel = "#api") => run("sessions_join", { channel }, as(id))
+  const post = (to: string[] = ["#api"]) => run("sessions_broadcast", { to, message: "hi" })
+  const sentTo = () => state.synthetic.map((s) => s.sessionID)
+
+  it("joins and leaves idempotently, for the caller only", async () => {
+    await Promise.all([join("ses_near", "#API"), join("ses_near", "api"), join("ses_near", "#db")])
+    expect([...storage.records]).toEqual([["channels:ses_near", ["api", "db"]]])
+    for (let i = 0; i < 2; i++) await run("sessions_leave", { channel: "#api" }, as("ses_near"))
+    const { content } = await run("sessions_leave", { channel: "#db" }, as("ses_near"))
+    expect(content).toMatch(/channels: none\.$/)
+    expect(storage.records.size).toBe(0)
+  })
+
+  it.each(["", "#", "##api", "a b", "-x", "a".repeat(33)])("refuses the name %j", async (channel) => {
+    await expect(join("ses_near", channel)).rejects.toThrow(/invalid channel/)
+    expect(storage.records.size).toBe(0)
+  })
+
+  it("reaches this directory's other members once each, never the sender", async () => {
+    await Promise.all([join("ses_me"), join("ses_near"), join("ses_near", "#db"), join("ses_far")])
+    const { content } = await post(["#api", "ses_near", "#db"])
+    expect(sentTo()).toEqual(["ses_near"])
+    expect(content).toMatch(/^Broadcast to 1 session/)
+    expect(content).not.toMatch(/ses_far/)
+  })
+
+  it("stops after leaving, and says when nobody is there", async () => {
+    await join("ses_near")
+    await run("sessions_leave", { channel: "#api" }, as("ses_near"))
+    expect((await post()).content).toMatch(/^#api — no other session has joined$/m)
+    expect(sentTo()).toEqual([])
+  })
+
+  it("leaves out deleted members and forks", async () => {
+    await join("ses_near")
+    put({ id: "ses_fork", location: { directory: "/w/one" }, fork: { sessionID: "ses_near" } })
+    state.sessions.delete("ses_near")
+    expect((await post()).content).toMatch(/no other session has joined/)
+    expect(storage.records.size).toBe(0)
+  })
+
+  it("sends nothing at all above the fanout limit", async () => {
+    for (let i = 0; i < 11; i++) {
+      put({ id: `ses_n${i}`, location: { directory: "/w/one" } })
+      await join(`ses_n${i}`)
+    }
+    await expect(post()).rejects.toThrow(/11 sessions, above the configured fanout/)
+    expect(sentTo()).toEqual([])
+  })
+
+  it("lists the channels of sessions in this directory", async () => {
+    await Promise.all([join("ses_near"), join("ses_mine")])
+    const { content } = await run("sessions_list", {})
+    expect(content).toMatch(/^ses_near .*\(#api, /m)
+    expect(content).not.toMatch(/^ses_mine .*#api/m)
+  })
+
+  it("gives no access to a member's transcript", async () => {
+    await Promise.all([join("ses_me"), join("ses_far")])
+    await expect(run("sessions_read", { session: "ses_far" })).rejects.toThrow(/same directory/)
   })
 })
