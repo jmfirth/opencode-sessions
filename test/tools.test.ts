@@ -22,6 +22,7 @@ const state = {
   activeFails: false,
   requests: [] as string[],
   synthetic: [] as Record<string, unknown>[],
+  waits: [] as { id: string; settle: () => void }[],
   created: [] as Record<string, unknown>[],
   syntheticFails: false,
   modelQueries: [] as string[],
@@ -101,6 +102,8 @@ beforeAll(async () => {
         if (state.syntheticFails) throw new Error("inbox unavailable")
         state.synthetic.push(input)
       },
+      wait: ({ sessionID }: { sessionID: string }) =>
+        new Promise<void>((resolve) => state.waits.push({ id: sessionID, settle: resolve })),
     },
   } as never)
 })
@@ -120,6 +123,7 @@ beforeEach(() => {
   state.activeFails = false
   state.requests = []
   state.synthetic = []
+  state.waits = []
   state.created = []
   state.syntheticFails = false
   state.modelQueries = []
@@ -315,5 +319,53 @@ describe("sessions_list", () => {
     const { content } = await run("sessions_list", {})
     expect(content).toMatch(/^ses_mine .*started by you/m)
     expect(content).not.toMatch(/ses_far/)
+  })
+})
+
+describe("sessions_watch", () => {
+  it("reports an idle session at once and wakes nobody", async () => {
+    const { content } = await run("sessions_watch", { session: "ses_near" })
+    expect(content).toMatch(/^already_idle: ses_near/)
+    expect(state.waits).toEqual([])
+  })
+
+  it("delivers one notice to the watcher when the run ends", async () => {
+    state.active = { ses_near: { type: "running" } }
+    const { content } = await run("sessions_watch", { session: "ses_near" })
+    expect(content).toMatch(/subscription_id: watch_\w+/)
+    expect(state.synthetic).toEqual([])
+    put({
+      id: "ses_near",
+      location: { directory: "/w/one" },
+      outcome: "failed",
+      time: { idle: Date.now() + 1 },
+    })
+    state.waits[0]?.settle()
+    await vi.waitFor(() => expect(state.synthetic).toHaveLength(1))
+    expect(state.synthetic[0]).toMatchObject({ sessionID: "ses_me", resume: true })
+    expect(state.synthetic[0]?.text).toMatch(/^<session-watch session="ses_near" ended="failed">/)
+  })
+
+  it("follows the directory scope of reading, and refuses the current session", async () => {
+    state.active = { ses_far: { type: "running" } }
+    await expect(run("sessions_watch", { session: "ses_far" })).rejects.toThrow(/same directory/)
+    await expect(run("sessions_watch", { session: "ses_me" })).rejects.toThrow(/current session/)
+    await expect(run("sessions_watch", { session: "ses_nope" })).rejects.toThrow(/no session with id/)
+    expect(state.waits).toEqual([])
+  })
+
+  it("says so when the running status cannot be read", async () => {
+    state.activeFails = true
+    await expect(run("sessions_watch", { session: "ses_near" })).rejects.toThrow(/503/)
+  })
+
+  it("lets only the watcher cancel", async () => {
+    state.active = { ses_near: { type: "running" } }
+    const { content } = await run("sessions_watch", { session: "ses_near" })
+    const subscription_id = /subscription_id: (\w+)/.exec(content)?.[1]
+    const other = { sessionID: "ses_mine", agent: "build" }
+    expect((await run("sessions_unwatch", { subscription_id }, other)).content).toMatch(/no active watch/)
+    expect((await run("sessions_unwatch", { subscription_id })).content).toMatch(/^Cancelled/)
+    expect((await run("sessions_unwatch", { subscription_id })).content).toMatch(/no active watch/)
   })
 })

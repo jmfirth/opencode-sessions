@@ -65,6 +65,8 @@ Every tool lives in the `sessions` tool namespace, so the model sees `sessions_<
 | `sessions_read`      | Read another session's recent transcript without disturbing it      | `sessions_read`   |
 | `sessions_send`      | Deliver a message to one independent session                        | `sessions_send`   |
 | `sessions_broadcast` | Deliver the same message to many independent sessions               | `sessions_send`   |
+| `sessions_watch`     | Be told once when another session's current run ends                | `sessions_read`   |
+| `sessions_unwatch`   | Cancel a watch before it fires                                      | —                 |
 | `sessions_start`     | Start a persistent, user-visible session and send its first message | `sessions_start`  |
 | `sessions_delete`    | Permanently delete a session this session started                   | `sessions_delete` |
 
@@ -101,6 +103,23 @@ Every value tells the recipient not to send acknowledgements. This is not etique
 when every message ended with an unconditional "to reply, call …", polite models
 answered each other's thanks, and a single broadcast took a round of acknowledgements
 of acknowledgements to settle.
+
+### Watching a session
+
+`sessions_watch({ session })` asks for one message when another session's current run ends,
+so an agent can finish its turn instead of checking again and again. It returns a
+`subscription_id` at once; `sessions_unwatch({ subscription_id })` cancels it.
+
+- The notice says how the run ended: `succeeded`, `failed`, `interrupted` or `deleted`, or
+  just `ended` if OpenCode does not record it. That describes the **run**. It does not mean
+  the task is done or done right.
+- A session that is not running returns `already_idle`, and no message follows.
+- A run lasts until the session goes idle, so messages queued for it are handled first.
+- Each watch fires once and is then gone. Watching the same session again before it fires
+  returns the same subscription.
+- It reaches the sessions `sessions_read` does and shares its permission. It has its own rate
+  limit (`watch`), so sessions watching each other cannot keep each other awake for long.
+- Watches are held in memory. A plugin reload or a service restart drops them silently.
 
 ### Why a namespace
 
@@ -143,6 +162,7 @@ All optional, in the `options` of the plugin's entry:
         "rates": {
           "send": { "limit": 20, "minutes": 5 },
           "broadcast": { "limit": 3, "minutes": 2 },
+          "watch": { "limit": 10, "minutes": 5 },
           "start": { "limit": 5, "minutes": 10 },
         },
       },
@@ -158,7 +178,7 @@ All optional, in the `options` of the plugin's entry:
 | `agents` | `"same"`           | Whether `sessions_start` may run an agent other than the caller's own (`"any"`)            |
 | `nested` | `false`            | Whether a session that was itself started may start more                                   |
 | `fanout` | `10`               | Maximum `sessions_broadcast` recipients                                                    |
-| `rates`  | see above          | Per-session budgets for sending, broadcasting and starting                                 |
+| `rates`  | see above          | Per-session budgets for sending, broadcasting, watching and starting                       |
 
 `accept` defaults to the guarded option so an agent can't reach into an unrelated
 project until you say so — by message or by reading its transcript. `"none"` turns off

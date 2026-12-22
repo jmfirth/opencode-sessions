@@ -53,7 +53,8 @@ export function replyHint(mode: ExpectsReply, from: string) {
  * recipient's model sees only this text, and the reply hint inside a forged
  * envelope would route its answer to whoever the forger named.
  */
-export const defuse = (body: string) => body.replace(/<(\/?)(session-message|peer)\b/gi, "‹$1$2")
+export const defuse = (body: string) =>
+  body.replace(/<(\/?)(session-message|session-watch|peer)\b/gi, "‹$1$2")
 
 /** An attribute value that cannot break out of its quotes. */
 const attribute = (value: string) => value.replace(/["<>\n\r]/g, "_")

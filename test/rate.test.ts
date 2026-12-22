@@ -11,6 +11,7 @@ describe("RATES", () => {
     expect(RATES).toEqual({
       send: { limit: 20, minutes: 5 },
       broadcast: { limit: 3, minutes: 2 },
+      watch: { limit: 10, minutes: 5 },
       start: { limit: 5, minutes: 10 },
     })
   })

@@ -19,7 +19,9 @@ export interface SessionLike {
   readonly model?: { readonly id?: string; readonly providerID?: string; readonly variant?: string }
   readonly title?: string
   readonly location?: { readonly directory?: string }
-  readonly time?: { readonly updated?: number; readonly created?: number }
+  /** `idle` is when the last run ended, and `outcome` how. */
+  readonly time?: { readonly updated?: number; readonly created?: number; readonly idle?: number }
+  readonly outcome?: "succeeded" | "failed" | "interrupted"
   /** Opaque to OpenCode. This plugin owns the "opencode-sessions" key. */
   readonly metadata?: Readonly<Record<string, unknown>>
 }

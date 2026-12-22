@@ -9,11 +9,13 @@
  *   sessions_read       — read another session's recent conversation
  *   sessions_send       — deliver a message to another session
  *   sessions_broadcast  — deliver the same message to several sessions
+ *   sessions_watch      — be told once when another session's run ends
+ *   sessions_unwatch    — cancel that
  *   sessions_start      — start an independent top-level session   (start: true)
  *   sessions_delete     — delete a session this one started        (start: true)
  *
  * sessions_read, sessions_start and sessions_delete each declare their own
- * permission action. The two sending tools share the single "sessions_send"
+ * permission action; sessions_watch shares sessions_read, since it observes. The two sending tools share the single "sessions_send"
  * action, mirroring how OpenCode gives edit/write/apply_patch one "edit"
  * action: denying it must deny all outbound messaging, or an agent simply
  * reaches for whichever verb was left enabled.
@@ -31,7 +33,7 @@
  *   nested  let a session that was itself started start more (default false)
  *   fanout  maximum sessions_broadcast recipients (default 10)
  *   rates   per-session budgets, e.g. { "broadcast": { "limit": 3, "minutes": 2 } }
- *           defaults: send 20/5m, broadcast 3/2m, start 5/10m
+ *           defaults: send 20/5m, broadcast 3/2m, watch 10/5m, start 5/10m
  *
  * Delivery rides OpenCode's durable session inbox. By default a message lands
  * when the recipient finishes what it is doing; `interrupt: true` ("steer" to
@@ -54,6 +56,7 @@ import { assertDeliverable, assertReadable, policy } from "./lib/policy.ts"
 import { rateLimit } from "./lib/rate.ts"
 import { render } from "./lib/transcript.ts"
 import type { SenderContext, SessionLike } from "./lib/types.ts"
+import { watches } from "./lib/watch.ts"
 
 /**
  * The slice of the plugin context opencode-sessions actually uses.
@@ -78,6 +81,7 @@ interface PluginContext {
   readonly session: {
     create: (input: Record<string, unknown>) => Promise<{ id?: string; data?: { id?: string } }>
     synthetic: (input: Record<string, unknown>) => Promise<unknown>
+    wait: (input: { sessionID: string }) => Promise<unknown>
   }
 }
 
@@ -97,6 +101,8 @@ const LIST = toolID(TOOL.list)
 const READ = toolID(TOOL.read)
 const SEND = toolID(TOOL.send)
 const BROADCAST = toolID(TOOL.broadcast)
+const WATCH = toolID(TOOL.watch)
+const UNWATCH = toolID(TOOL.unwatch)
 const START = toolID(TOOL.start)
 const DELETE = toolID(TOOL.delete)
 
@@ -190,6 +196,13 @@ const named = (id: string) =>
     throw error
   })
 
+/** A session by id, or undefined only when the service says it does not exist. */
+const existing = (id: string) =>
+  session(id).catch((error: unknown) => {
+    if ((error as { message?: string } | undefined)?.message === "no such session") return undefined
+    throw error
+  })
+
 // `/api/session/active` returns { data: { [sessionID]: { type: "running" } } }.
 const active = (): Promise<Record<string, unknown>> =>
   api("/api/session/active").then((body) => body.data ?? {})
@@ -256,6 +269,21 @@ function delivered(interrupt: boolean, mode: ExpectsReply) {
 export default {
   id: "opencode-sessions",
   setup: async (ctx: PluginContext) => {
+    const watching = watches({
+      running: async (id) => Boolean((await active())[id]),
+      wait: (sessionID) => ctx.session.wait({ sessionID }),
+      find: existing,
+      notify: (sessionID, { text, metadata }) =>
+        ctx.session.synthetic({
+          sessionID,
+          description: "Watched session is idle",
+          delivery: "queue",
+          resume: true,
+          metadata,
+          text,
+        }),
+    })
+
     const add =
       (
         name: ToolName,
@@ -529,6 +557,51 @@ export default {
         },
       })(tools)
 
+      add(TOOL.watch, PERMISSION.read, {
+        description:
+          "Be told once, by a message in this session, when another session's current run ends — it " +
+          "finished, failed, was interrupted or was deleted. Returns at once with a subscription_id: end " +
+          'your turn, do not poll. Returns "already_idle" and sends nothing later if it is not running ' +
+          "now. An ended run does not mean the task succeeded. If you messaged the session and want its " +
+          "answer, you do not need this: the answer arrives by itself. Reaches the same sessions " +
+          `${READ} does.`,
+        input: {
+          type: "object",
+          properties: { session: { type: "string", description: `Session id to watch, from ${LIST}.` } },
+          required: ["session"],
+        },
+        execute: async (input: { session: string }, context: SenderContext) => {
+          if (input.session === context.sessionID)
+            throw new Error(`${WATCH} cannot target the current session`)
+          const [self, target] = await Promise.all([caller(context), named(input.session)])
+          assertReadable(ctx, self, target)
+          rateLimit(ctx, "watch", self.id)
+          const id = await watching.add(self.id, target)
+          return {
+            content: id
+              ? `Watching ${target.id} [${where(target)}]. subscription_id: ${id}. One message arrives here ` +
+                `when its current run ends — end your turn rather than waiting. Cancel with ${UNWATCH}.`
+              : `already_idle: ${target.id} [${where(target)}] is not running, so there is nothing to wait for ` +
+                "and no message will follow.",
+          }
+        },
+      })(tools)
+
+      add(TOOL.unwatch, undefined, {
+        description: `Cancel a watch this session started with ${WATCH}, before it has fired.`,
+        input: {
+          type: "object",
+          properties: { subscription_id: { type: "string", description: `The id ${WATCH} returned.` } },
+          required: ["subscription_id"],
+        },
+        execute: async (input: { subscription_id: string }, context: SenderContext) => ({
+          content: watching.remove(context.sessionID, input.subscription_id)
+            ? `Cancelled ${input.subscription_id}. No message will follow.`
+            : `This session has no active watch ${input.subscription_id}: it already fired, was cancelled, ` +
+              "or was lost when the plugin reloaded.",
+        }),
+      })(tools)
+
       if (!policy(ctx).start) return
 
       add(TOOL.start, PERMISSION.start, {
@@ -725,5 +798,8 @@ export default {
         },
       })(tools)
     })
+
+    // OpenCode runs this when it unloads or reloads the plugin.
+    return () => watching.clear()
   },
 }

@@ -163,13 +163,21 @@ async function register(options: Record<string, unknown>) {
     session: {
       create: async () => ({ id: "ses_stub" }),
       synthetic: async () => undefined,
+      wait: async () => undefined,
     },
   })
   return tools
 }
 
 const tools = await register({ start: true })
-const MESSAGING = ["sessions_list", "sessions_read", "sessions_send", "sessions_broadcast"]
+const MESSAGING = [
+  "sessions_list",
+  "sessions_read",
+  "sessions_send",
+  "sessions_broadcast",
+  "sessions_watch",
+  "sessions_unwatch",
+]
 const LIFECYCLE = ["sessions_start", "sessions_delete"]
 
 await check("setup() registers every tool under the sessions namespace", () => {
@@ -196,6 +204,8 @@ await check("each tool declares the right permission action", () => {
     sessions_read: "sessions_read",
     sessions_send: "sessions_send",
     sessions_broadcast: "sessions_send",
+    sessions_watch: "sessions_read",
+    sessions_unwatch: undefined,
     sessions_start: "sessions_start",
     sessions_delete: "sessions_delete",
   }

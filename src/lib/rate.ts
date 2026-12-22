@@ -15,7 +15,7 @@
  */
 import type { OptionsSource } from "./types.ts"
 
-export type RateKind = "send" | "broadcast" | "start"
+export type RateKind = "send" | "broadcast" | "watch" | "start"
 
 export interface Rate {
   readonly limit: number
@@ -25,6 +25,7 @@ export interface Rate {
 export const RATES: Record<RateKind, Rate> = {
   send: { limit: 20, minutes: 5 },
   broadcast: { limit: 3, minutes: 2 },
+  watch: { limit: 10, minutes: 5 },
   start: { limit: 5, minutes: 10 },
 }
 
@@ -62,8 +63,10 @@ export function rateLimit(ctx: OptionsSource, kind: RateKind, sessionID: string,
         `and this session has used them. Wait ${wait}s, or raise the opencode-sessions "rates" option. ` +
         (kind === "start"
           ? "This guards against sessions starting sessions in a runaway chain."
-          : "This guards against two agents messaging each other in a loop; it does not limit how long " +
-            "a genuine exchange may run."),
+          : kind === "watch"
+            ? "This guards against sessions waking each other in a loop."
+            : "This guards against two agents messaging each other in a loop; it does not limit how long " +
+              "a genuine exchange may run."),
     )
   }
 

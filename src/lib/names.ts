@@ -19,6 +19,8 @@ export const TOOL = {
   read: "read",
   send: "send",
   broadcast: "broadcast",
+  watch: "watch",
+  unwatch: "unwatch",
   start: "start",
   delete: "delete",
 } as const
