@@ -36,13 +36,19 @@ const LEGACY_SOURCES = ["opencode-messaging", "peer"]
 export const isMessageSource = (source: unknown): source is string =>
   source === SOURCE || LEGACY_SOURCES.includes(source as string)
 
+/** Which message this is, and which one it answers. */
+export interface MessageRef {
+  readonly id?: string
+  readonly replyTo?: string
+}
+
 /** The closing line that tells the recipient whether, and how, to answer. */
-export function replyHint(mode: ExpectsReply, from: string) {
-  const send = toolID(TOOL.send)
-  if (mode === "yes") return `The sender asked for a reply. Answer with ${send} to="${from}".`
+export function replyHint(mode: ExpectsReply, from: string, id?: string) {
+  const answer = `${toolID(TOOL.send)} to="${from}"${id ? ` reply_to="${id}"` : ""}`
+  if (mode === "yes") return `The sender asked for a reply. Answer with ${answer}.`
   if (mode === "no") return "No reply expected. Do not respond to this message."
   return (
-    `If the sender needs something from you, answer with ${send} to="${from}". ` +
+    `If the sender needs something from you, answer with ${answer}. ` +
     "Do not reply just to acknowledge, thank, or confirm."
   )
 }
@@ -64,13 +70,17 @@ export const envelope = (
   from: string,
   message: string,
   mode: ExpectsReply = "if_useful",
+  ref: MessageRef = {},
 ) =>
   [
     `<session-message from="${attribute(context.sessionID)}" agent="${attribute(context.agent)}" ` +
-      `directory="${attribute(from)}" expects-reply="${mode}">`,
+      `directory="${attribute(from)}" expects-reply="${mode}"` +
+      (ref.id ? ` message-id="${attribute(ref.id)}"` : "") +
+      (ref.replyTo ? ` reply-to="${attribute(ref.replyTo)}"` : "") +
+      ">",
     defuse(message.trim()),
     "",
-    replyHint(mode, context.sessionID),
+    replyHint(mode, context.sessionID, ref.id),
     "</session-message>",
   ].join("\n")
 
@@ -79,12 +89,14 @@ export const provenance = (
   context: SenderContext,
   self: SessionLike | undefined,
   mode: ExpectsReply = "if_useful",
+  replyTo?: string,
 ) => ({
   source: SOURCE,
   fromSessionID: context.sessionID,
   fromAgent: context.agent,
   fromDirectory: self?.location?.directory ?? "",
   expectsReply: mode,
+  ...(replyTo ? { replyTo } : {}),
 })
 
 // Every closing line any version of the envelope has carried, matched exactly
@@ -93,9 +105,9 @@ const HINT = new RegExp(
   "\\n*(?:" +
     [
       'To reply, call (?:peer_send|session_message_send) with to="[^"]*"\\.',
-      'The sender asked for a reply\\. Answer with \\w+ to="[^"]*"\\.',
+      'The sender asked for a reply\\. Answer with \\w+ to="[^"]*"(?: reply_to="[^"]*")?\\.',
       "No reply expected\\. Do not respond to this message\\.",
-      'If the sender needs something from you, answer with \\w+ to="[^"]*"\\. ' +
+      'If the sender needs something from you, answer with \\w+ to="[^"]*"(?: reply_to="[^"]*")?\\. ' +
         "Do not reply just to acknowledge, thank, or confirm\\.",
     ].join("|") +
     ")\\s*$",

@@ -17,7 +17,7 @@ import { createMemo, createResource, createSignal, For, Index, onCleanup, Show }
 import type { Plugin } from "@opencode-ai/plugin/tui"
 import { basename, where } from "./lib/format.ts"
 import { fetchHistory, merge, type ListPage } from "./lib/history.ts"
-import { threads } from "./lib/threads.ts"
+import { original, threads, type Entry } from "./lib/threads.ts"
 import type { SessionLike } from "./lib/types.ts"
 
 type Context = Plugin.Context
@@ -96,6 +96,16 @@ function useTerminalRows(context: Context) {
 interface Scroller {
   scrollBy(delta: number): void
   scrollTo(position: number): void
+  scrollChildIntoView(id: string): void
+}
+
+const QUOTE_CHARS = 80
+
+/** One line of the message an entry answers — or only that it is not here. */
+function quote(entry: Entry, entries: readonly Entry[]) {
+  const text = original(entry, entries)?.text.replace(/\s+/g, " ")
+  if (text === undefined) return "a message not shown in this thread"
+  return text.length > QUOTE_CHARS ? `${text.slice(0, QUOTE_CHARS)}…` : text
 }
 
 function ThreadView(props: { context: Context; sessionID: string; peerID: string }) {
@@ -178,6 +188,7 @@ function ThreadView(props: { context: Context; sessionID: string; peerID: string
             <Index each={entries()}>
               {(entry) => (
                 <box
+                  id={entry().id}
                   flexDirection="column"
                   flexShrink={0}
                   paddingLeft={1}
@@ -191,6 +202,18 @@ function ThreadView(props: { context: Context; sessionID: string; peerID: string
                   <text fg={theme.text.subdued}>
                     {entry().direction === "out" ? "sent" : "received"} · {clock(entry().time)}
                   </text>
+                  {/* Click to go to the message being answered. */}
+                  <Show when={entry().replyTo}>
+                    {(replyTo) => (
+                      <text
+                        fg={theme.text.subdued}
+                        wrapMode="none"
+                        onMouseUp={() => scroller?.scrollChildIntoView(replyTo())}
+                      >
+                        ↳ {quote(entry(), entries())}
+                      </text>
+                    )}
+                  </Show>
                   {/* Plain wrapped text: OpenTUI's <markdown> requires a SyntaxStyle the
                       plugin API does not expose, and renders nothing without one. */}
                   <text fg={theme.text.default} wrapMode="word" width="100%">

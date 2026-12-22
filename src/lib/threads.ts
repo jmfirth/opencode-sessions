@@ -17,7 +17,15 @@ export interface Entry {
   readonly direction: Direction
   readonly text: string
   readonly time: number
+  /** The message's id in the recipient's history; absent for sends that predate ids. */
+  readonly id?: string
+  /** The id of the message this one answers. */
+  readonly replyTo?: string
 }
+
+/** The message `entry` answers, when it is still part of this thread. */
+export const original = (entry: Entry, entries: readonly Entry[]) =>
+  entry.replyTo ? entries.find((other) => other.id === entry.replyTo) : undefined
 
 export interface Thread {
   readonly peerID: string
@@ -25,10 +33,15 @@ export interface Thread {
 }
 
 interface ThreadMessage {
+  readonly id?: string
   readonly type?: string
   readonly text?: unknown
   readonly time?: { readonly created?: number }
-  readonly metadata?: { readonly source?: string; readonly fromSessionID?: string }
+  readonly metadata?: {
+    readonly source?: string
+    readonly fromSessionID?: string
+    readonly replyTo?: unknown
+  }
   readonly content?: unknown
 }
 
@@ -37,7 +50,7 @@ interface ToolPart {
   readonly name?: string
   readonly state?: {
     readonly status?: string
-    readonly input?: { readonly to?: unknown; readonly message?: unknown }
+    readonly input?: { readonly to?: unknown; readonly message?: unknown; readonly reply_to?: unknown }
     /** The tool's result: text parts, or a bare string in older history. */
     readonly content?: unknown
     readonly output?: unknown
@@ -57,21 +70,25 @@ function resultText(state: ToolPart["state"]): string | undefined {
   return undefined
 }
 
-/** A broadcast result line per recipient: `<id> [where] — sent`, or "— delivered" in older history. */
-const REACHED = /^(\S+)(?: \[[^\]]*\])? — (?:sent|delivered)$/gm
+/** A send result's opening: `Sent to <id> [where] as <message id>.` */
+const SENT_AS = /^Sent to .* as (msg_\w+)\./
+
+/** A broadcast result line per recipient: `<id> [where] — sent as <message id>`; older history has less. */
+const REACHED = /^(\S+)(?: \[[^\]]*\])? — (?:sent|delivered)(?: as (msg_\w+))?$/gm
+
+const text = (value: unknown) => (typeof value === "string" && value ? value : undefined)
 
 /**
- * Who a broadcast actually reached. Its result lists every recipient, including
+ * Who a broadcast actually reached, and each recipient's message id. Its result lists every recipient, including
  * those an all=true broadcast matched at the time; without a readable result
  * (older history), the addressed `to` list is the best record there is.
  */
-function reached(state: ToolPart["state"]): string[] {
-  const text = resultText(state)
-  if (text !== undefined && /^Broadcast/m.test(text))
-    return [...text.matchAll(REACHED)].map((m) => m[1] as string)
-  return Array.isArray(state?.input?.to)
-    ? state.input.to.filter((to): to is string => typeof to === "string" && to.length > 0)
-    : []
+function reached(state: ToolPart["state"]): Map<string, string | undefined> {
+  const result = resultText(state)
+  if (result !== undefined && /^Broadcast/m.test(result))
+    return new Map([...result.matchAll(REACHED)].map((m) => [m[1] as string, m[2]]))
+  const to = Array.isArray(state?.input?.to) ? state.input.to : []
+  return new Map(to.flatMap((id) => (typeof id === "string" && id ? [[id, undefined]] : [])))
 }
 
 /** Groups one session's messages into a two-way thread per peer, oldest first. */
@@ -89,7 +106,14 @@ export function threads(messages: readonly unknown[] | undefined): Thread[] {
 
     if (message.type === "synthetic" && isMessageSource(message.metadata?.source)) {
       const from = message.metadata.fromSessionID
-      if (from) add(from, { direction: "in", text: unwrap(String(message.text ?? "")), time })
+      if (from)
+        add(from, {
+          direction: "in",
+          text: unwrap(String(message.text ?? "")),
+          time,
+          id: message.id,
+          replyTo: text(message.metadata.replyTo),
+        })
       continue
     }
 
@@ -101,11 +125,16 @@ export function threads(messages: readonly unknown[] | undefined): Thread[] {
         const status = part.state?.status
         if (status !== undefined && status !== "completed") continue
         const input = part.state?.input
-        const text = String(input?.message ?? "").trim()
+        const sent = { direction: "out" as const, text: String(input?.message ?? "").trim(), time }
         if (SEND_TOOL_IDS.includes(part.name ?? "")) {
-          if (typeof input?.to === "string" && input.to) add(input.to, { direction: "out", text, time })
+          if (typeof input?.to === "string" && input.to)
+            add(input.to, {
+              ...sent,
+              id: SENT_AS.exec(resultText(part.state) ?? "")?.[1],
+              replyTo: text(input.reply_to),
+            })
         } else if (BROADCAST_TOOL_IDS.includes(part.name ?? "")) {
-          for (const to of new Set(reached(part.state))) add(to, { direction: "out", text, time })
+          for (const [to, id] of reached(part.state)) add(to, { ...sent, id })
         }
       }
     }

@@ -11,6 +11,7 @@ import type { JSX as SolidJSX } from "solid-js"
 type Color = string
 
 interface Common {
+  id?: string
   children?: SolidJSX.Element
   flexDirection?: "row" | "column"
   flexGrow?: number

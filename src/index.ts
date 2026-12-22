@@ -44,8 +44,9 @@
 import { readFileSync, statSync } from "node:fs"
 import { homedir } from "node:os"
 import { isAbsolute, join } from "node:path"
-import { envelope, expectsReply, provenance, type ExpectsReply } from "./lib/envelope.ts"
+import { envelope, expectsReply, isMessageSource, provenance, type ExpectsReply } from "./lib/envelope.ts"
 import { ago, basename, model as formatModel, where } from "./lib/format.ts"
+import { messageID } from "./lib/ids.ts"
 import { chooseModel, type CatalogModel } from "./lib/models.ts"
 import { NAMESPACE, PERMISSION, TOOL, toolID, type ToolName } from "./lib/names.ts"
 import { startedBy, startedMetadata } from "./lib/ownership.ts"
@@ -189,6 +190,32 @@ const named = (id: string) =>
       throw new Error(`no session with id ${id} — call ${LIST} for current ids`)
     throw error
   })
+
+/** Whether session `holder` received message `id` from session `sender` through this plugin. */
+const received = (holder: string, id: string, sender: string): Promise<boolean> =>
+  api(`/api/session/${encodeURIComponent(holder)}/message/${encodeURIComponent(id)}`).then(
+    ({ data }) =>
+      data?.type === "synthetic" &&
+      isMessageSource(data.metadata?.source) &&
+      data.metadata.fromSessionID === sender,
+    (error: unknown) => {
+      if ((error as { message?: string } | undefined)?.message === "no such session") return false
+      throw error
+    },
+  )
+
+/**
+ * Throws unless message `id` passed between these two sessions, in either
+ * direction. The refusal says no more than that: whether the id exists
+ * somewhere else is not the caller's to learn.
+ */
+async function assertExchanged(self: string, peer: string, id: string) {
+  if ((await received(self, id, peer)) || (await received(peer, id, self))) return
+  throw new Error(
+    `reply_to ${id} is not a message exchanged with ${peer}. Use the message-id of a message it sent ` +
+      "you, or leave reply_to out.",
+  )
+}
 
 // `/api/session/active` returns { data: { [sessionID]: { type: "running" } } }.
 const active = (): Promise<Record<string, unknown>> =>
@@ -394,13 +421,25 @@ export default {
                 "What to say. Include enough context to stand alone — the session cannot see your " +
                 "conversation, only this message.",
             },
+            reply_to: {
+              type: "string",
+              description:
+                "The message-id of the message this answers, from its envelope. Give it whenever you " +
+                "answer one, so the recipient can tell which of its messages you mean.",
+            },
             expects_reply: EXPECTS_REPLY_INPUT,
             interrupt: INTERRUPT_INPUT,
           },
           required: ["to", "message"],
         },
         execute: async (
-          input: { to: string; message: string; expects_reply?: ExpectsReply; interrupt?: boolean },
+          input: {
+            to: string
+            message: string
+            reply_to?: string
+            expects_reply?: ExpectsReply
+            interrupt?: boolean
+          },
           context: SenderContext,
         ) => {
           if (input.to === context.sessionID) throw new Error(`${SEND} cannot target the current session`)
@@ -410,20 +449,24 @@ export default {
           const mode = expectsReply(input.expects_reply)
           const [self, recipient] = await Promise.all([caller(context), named(input.to)])
           assertDeliverable(ctx, self, recipient)
+          const replyTo = input.reply_to?.trim() || undefined
+          if (replyTo) await assertExchanged(self.id, recipient.id, replyTo)
           rateLimit(ctx, "send", context.sessionID)
+          const id = messageID()
           const from = basename(self.location?.directory ?? "")
 
           await ctx.session.synthetic({
             sessionID: input.to,
+            id,
             description: `Message from ${from}/${context.agent}`,
             delivery: interrupt ? "steer" : "queue",
             resume: true,
-            metadata: provenance(context, self, mode),
-            text: envelope(context, from, input.message, mode),
+            metadata: provenance(context, self, mode, replyTo),
+            text: envelope(context, from, input.message, mode, { id, replyTo }),
           })
 
           return {
-            content: `Sent to ${input.to} [${where(recipient)}]. ${delivered(interrupt, mode)}`,
+            content: `Sent to ${input.to} [${where(recipient)}] as ${id}. ${delivered(interrupt, mode)}`,
           }
         },
       })(tools)
@@ -504,15 +547,18 @@ export default {
               if (target.missing) return `${target.id} — no such session`
               try {
                 assertDeliverable(ctx, self, target)
+                // Its own id per recipient, so an answer names one delivery.
+                const id = messageID()
                 await ctx.session.synthetic({
                   sessionID: target.id,
+                  id,
                   description: `Broadcast from ${from}/${context.agent}`,
                   delivery: interrupt ? "steer" : "queue",
                   resume: true,
                   metadata: { ...provenance(context, self, mode), broadcast: true },
-                  text: envelope(context, from, input.message, mode),
+                  text: envelope(context, from, input.message, mode, { id }),
                 })
-                return `${target.id} [${where(target)}] — sent`
+                return `${target.id} [${where(target)}] — sent as ${id}`
               } catch (error: unknown) {
                 return `${target.id} — failed: ${(error as { message?: string } | undefined)?.message ?? "unknown error"}`
               }
@@ -637,17 +683,19 @@ export default {
           const id = created?.id ?? created?.data?.id
           if (!id) throw new Error("session was created but no id was returned")
           const from = basename(self.location?.directory ?? "")
+          const opening = messageID()
 
           // The session exists from here on: any failure must name it, or a
           // retry would leave this one behind as an unknown, empty duplicate.
           try {
             await ctx.session.synthetic({
               sessionID: id,
+              id: opening,
               description: `Opening message from ${from}/${context.agent}`,
               delivery: "queue",
               resume: true,
               metadata: { ...provenance(context, self, mode), started: true },
-              text: envelope(context, from, input.message, mode),
+              text: envelope(context, from, input.message, mode, { id: opening }),
             })
           } catch (error: unknown) {
             throw new Error(

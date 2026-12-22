@@ -48,6 +48,13 @@ async function fakeService(url: string, init?: RequestInit) {
   if (pathname === "/api/session/active")
     return state.activeFails ? json({}, 503) : json({ data: state.active })
   if (pathname === "/api/session" && method === "GET") return json({ data: [...state.sessions.values()] })
+  const message = /^\/api\/session\/([^/]+)\/message\/([^/]+)$/.exec(pathname)
+  if (message) {
+    // A delivered message sits in its recipient's history under the id it was sent with.
+    const [, holder, id] = message
+    const found = state.synthetic.find((s) => s.sessionID === holder && s.id === id)
+    return found ? json({ data: { ...found, type: "synthetic" } }) : json({}, 404)
+  }
   const match = /^\/api\/session\/([^/]+)(\/interrupt)?$/.exec(pathname)
   const id = match ? decodeURIComponent(match[1] as string) : undefined
   if (!id || !state.sessions.has(id)) return json({}, 404)
@@ -304,7 +311,7 @@ describe("sessions_broadcast", () => {
       to: ["ses_near", "ses_far", "ses_nope"],
       message: "hi",
     })
-    expect(content).toMatch(/^ses_near \[.*\] — sent$/m)
+    expect(content).toMatch(/^ses_near \[.*\] — sent as msg_\w+$/m)
     expect(content).toMatch(/^ses_far — failed: /m)
     expect(content).toMatch(/^ses_nope — no such session$/m)
   })
@@ -315,5 +322,50 @@ describe("sessions_list", () => {
     const { content } = await run("sessions_list", {})
     expect(content).toMatch(/^ses_mine .*started by you/m)
     expect(content).not.toMatch(/ses_far/)
+  })
+})
+
+describe("replies", () => {
+  const near = { sessionID: "ses_near", agent: "build" }
+  const send = async (from: string, to: string, message: string, reply_to?: string) => {
+    await run("sessions_send", { to, message, reply_to }, { sessionID: from, agent: "build" })
+    return state.synthetic.at(-1) as { id: string; text: string; metadata: Record<string, unknown> }
+  }
+
+  it("links answers to two parallel questions, in either order", async () => {
+    const one = await send("ses_me", "ses_near", "one?")
+    const two = await send("ses_me", "ses_near", "two?")
+    expect(one.text).toContain(`message-id="${one.id}"`)
+    expect(one.text).toContain(`to="ses_me" reply_to="${one.id}"`)
+    const second = await send("ses_near", "ses_me", "2", two.id)
+    const first = await send("ses_near", "ses_me", "1", one.id)
+    expect([second.metadata.replyTo, first.metadata.replyTo]).toEqual([two.id, one.id])
+    expect(first.text).toContain(` reply-to="${one.id}">`)
+  })
+
+  it("accepts a follow-up to the caller's own message", async () => {
+    const one = await send("ses_me", "ses_near", "one?")
+    expect((await send("ses_me", "ses_near", "also", one.id)).metadata.replyTo).toBe(one.id)
+  })
+
+  it("refuses a message from another conversation, or none at all", async () => {
+    put({ id: "ses_third", location: { directory: "/w/one" } })
+    const other = await send("ses_third", "ses_near", "private")
+    const refusal = /is not a message exchanged with ses_me/
+    await expect(send("ses_near", "ses_me", "re", other.id)).rejects.toThrow(refusal)
+    await expect(send("ses_near", "ses_me", "re", "msg_nope")).rejects.toThrow(refusal)
+    await expect(send("ses_near", "ses_me", "re", "../ses_me")).rejects.toThrow(refusal)
+    expect(state.synthetic).toHaveLength(1)
+  })
+
+  it("gives each broadcast recipient its own id to answer", async () => {
+    put({ id: "ses_third", location: { directory: "/w/one" } })
+    await run("sessions_broadcast", { to: ["ses_near", "ses_third"], message: "hi" })
+    const [a, b] = state.synthetic as { id: string }[]
+    expect(a?.id).not.toBe(b?.id)
+    await run("sessions_send", { to: "ses_me", message: "re", reply_to: a?.id }, near)
+    await expect(
+      run("sessions_send", { to: "ses_me", message: "re", reply_to: b?.id }, near),
+    ).rejects.toThrow(/not a message exchanged/)
   })
 })

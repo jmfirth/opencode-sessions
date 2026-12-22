@@ -97,7 +97,14 @@ An idle recipient receives the message immediately either way.
 - **`if_useful`** (default) — answer only with something the sender needs.
 - **`no`** — an announcement, or an answer that needs no response.
 
-Every value tells the recipient not to send acknowledgements. This is not etiquette:
+`reply_to` names the message being answered. Every message shows its recipient a
+`message-id`, and the reply line quotes it, so with several questions in flight each answer
+says which one it belongs to, in whatever order they arrive. It is optional. The id must be of
+a message these two sessions exchanged — one the recipient sent, or an earlier one of your own
+that it has picked up — or the send is refused. A broadcast gives each recipient its own id.
+Ids are OpenCode's own message ids, so messages from before this feature can be answered too.
+
+Every value of `expects_reply` tells the recipient not to send acknowledgements. This is not etiquette:
 when every message ended with an unconditional "to reply, call …", polite models
 answered each other's thanks, and a single broadcast took a round of acknowledgements
 of acknowledgements to settle.
@@ -115,6 +122,9 @@ shared flat id space, so neither core nor another plugin can collide with them.
   an alias; it answers the adjacent question, "who _could_ I talk to".
 - **Messages sidebar** — per-peer summary for the current session, with a live
   running/idle dot. Click through to the thread. Toggle it from the command palette.
+
+A reply shows a line of the message it answers; click it to go there. If that message has been
+reverted, or is older than the history shown, the reply says it is not shown and stays readable.
 
 Threads are derived live from the session's own messages — inbound ones are synthetic
 messages tagged with sender provenance, outbound ones are completed `sessions_send` and

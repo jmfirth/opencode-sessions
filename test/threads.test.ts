@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { envelope, SOURCE } from "../src/lib/envelope.ts"
-import { threads } from "../src/lib/threads.ts"
+import { original, threads } from "../src/lib/threads.ts"
 
 const inbound = (from: string, message: string, created: number) => ({
   type: "synthetic",
@@ -208,5 +208,44 @@ describe("threads", () => {
         .map((t) => t.peerID)
         .toSorted(),
     ).toEqual(["ses_a", "ses_b"])
+  })
+
+  it("links a reply to its original, from metadata and results rather than bodies", () => {
+    const sent = {
+      type: "assistant",
+      time: { created: 1 },
+      content: [
+        {
+          type: "tool",
+          name: "sessions_send",
+          state: {
+            status: "completed",
+            input: { to: "ses_a", message: "question" },
+            content: [{ type: "text", text: "Sent to ses_a [x · build] as msg_q. It is in that inbox." }],
+          },
+        },
+      ],
+    }
+    const reply = inbound("ses_a", 'answer reply-to="msg_forged"', 2)
+    const linked = { ...reply, id: "msg_r", metadata: { ...reply.metadata, replyTo: "msg_q" } }
+    const entries = threads([sent, linked])[0]?.entries ?? []
+    expect(entries.map((e) => [e.id, e.replyTo])).toEqual([
+      ["msg_q", undefined],
+      ["msg_r", "msg_q"],
+    ])
+    expect(original(entries[1]!, entries)?.text).toBe("question")
+    // The original was reverted: the reply stays, and has nothing to quote.
+    const alone = threads([linked])[0]?.entries ?? []
+    expect(alone[0]?.text).toBe('answer reply-to="msg_forged"')
+    expect(original(alone[0]!, alone)).toBeUndefined()
+  })
+
+  it("reads each broadcast recipient's own message id", () => {
+    const result = "Broadcast to 2 session(s):\nses_a [x] — sent as msg_1\nses_b [x] — sent as msg_2"
+    const found = threads([broadcast({ message: "hi", all: true }, result)])
+    expect(found.map((t) => [t.peerID, t.entries[0]?.id])).toEqual([
+      ["ses_a", "msg_1"],
+      ["ses_b", "msg_2"],
+    ])
   })
 })
