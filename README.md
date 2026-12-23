@@ -140,6 +140,7 @@ All optional, in the `options` of the plugin's entry:
         "agents": "same",
         "nested": false,
         "fanout": 10,
+        "multiServe": { "enabled": false },
         "rates": {
           "send": { "limit": 20, "minutes": 5 },
           "broadcast": { "limit": 3, "minutes": 2 },
@@ -151,14 +152,15 @@ All optional, in the `options` of the plugin's entry:
 }
 ```
 
-| Option   | Default            | Meaning                                                                                    |
-| -------- | ------------------ | ------------------------------------------------------------------------------------------ |
-| `accept` | `"same-directory"` | Which existing sessions may be messaged and read: `"any"`, `"same-directory"`, or `"none"` |
-| `start`  | `false`            | Whether to register `sessions_start` and `sessions_delete`                                 |
-| `agents` | `"same"`           | Whether `sessions_start` may run an agent other than the caller's own (`"any"`)            |
-| `nested` | `false`            | Whether a session that was itself started may start more                                   |
-| `fanout` | `10`               | Maximum `sessions_broadcast` recipients                                                    |
-| `rates`  | see above          | Per-session budgets for sending, broadcasting and starting                                 |
+| Option       | Default            | Meaning                                                                                    |
+| ------------ | ------------------ | ------------------------------------------------------------------------------------------ |
+| `accept`     | `"same-directory"` | Which existing sessions may be messaged and read: `"any"`, `"same-directory"`, or `"none"` |
+| `start`      | `false`            | Whether to register `sessions_start` and `sessions_delete`                                 |
+| `agents`     | `"same"`           | Whether `sessions_start` may run an agent other than the caller's own (`"any"`)            |
+| `nested`     | `false`            | Whether a session that was itself started may start more                                   |
+| `fanout`     | `10`               | Maximum `sessions_broadcast` recipients                                                    |
+| `multiServe` | off                | Whether to ask other OpenCode server processes which sessions they are running             |
+| `rates`      | see above          | Per-session budgets for sending, broadcasting and starting                                 |
 
 `accept` defaults to the guarded option so an agent can't reach into an unrelated
 project until you say so — by message or by reading its transcript. `"none"` turns off
@@ -170,6 +172,45 @@ the consent, and a started session that could not report back would be useless. 
 `"none"` overrides that. Session lifecycle is off by default
 and has its own permissions because many users will want messaging without
 model-created sessions.
+
+### Several OpenCode servers
+
+Each IDE can run its own OpenCode server next to the background service. They share one
+session database, so all of them see every session, but a run belongs to the process
+that started it. By default this plugin asks only the background service, which does not
+know about runs elsewhere.
+
+With `"multiServe": { "enabled": true }` on every server, `sessions_list` says which
+process is running each session in this directory:
+
+| Shown                              | Meaning                                                    |
+| ---------------------------------- | ---------------------------------------------------------- |
+| `running · local`                  | Running in this process                                    |
+| `running · remote 3f2a`            | Running in another process; the label lasts until it exits |
+| `conflict: running in 2 processes` | Two processes are running it at once                       |
+| `unknown · unbound`                | No process that answered is running it                     |
+| `unavailable`                      | A process did not answer, so it may be running there       |
+
+OpenCode does not say which IDE has an idle session open, so idle is shown as unknown.
+Processes answer only for their own directory: with `all: true`, or `accept: "any"`, a
+session of another directory is unknown unless it runs in this process, and a run
+elsewhere does not stop a message to it.
+
+**Messages are not routed between processes yet.** Delivering to a session from a process
+other than the one running it starts a second run alongside the first. With the option
+on, `sessions_send` and `sessions_broadcast` therefore refuse a session that is running
+elsewhere, in conflict or unavailable. An idle one is still delivered to, and runs in the
+sender's process. The check comes just before sending, so a run that starts elsewhere in
+between is not caught.
+
+Servers find each other through Unix sockets in `$XDG_STATE_HOME/opencode-sessions/run`
+(`~/.local/state` by default), which only your user can open. They exchange session ids
+and running state: no message text, passwords or addresses. This keeps other users out, but not
+other programs you run. It needs macOS or Linux and an OpenCode version that lets plugins
+list sessions (2.6.6 does). Where it cannot work, `sessions_list` says why and sending is
+refused. Servers without the option on are invisible to the others. The running dot in the
+TUI covers only the server the TUI is attached to, and `sessions_delete` still asks only
+the background service. To turn it off, remove the option and reload.
 
 ### Starting sessions
 

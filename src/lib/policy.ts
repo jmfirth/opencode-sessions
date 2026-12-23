@@ -6,6 +6,7 @@
  *   agents    "same" (default) | "any" — which agent sessions_start may run
  *   nested    let a started session start sessions of its own (default false)
  *   fanout    maximum sessions_broadcast recipients (default 10)
+ *   multiServe  { enabled } — cooperate with other OpenCode servers (default off)
  *
  * `accept` defaults to "same-directory" so an agent cannot reach into work in
  * an unrelated project without the user opting in. It governs messaging
@@ -37,6 +38,7 @@ export interface Policy {
   readonly agents: "same" | "any"
   readonly nested: boolean
   readonly fanout: number
+  readonly multiServe: boolean
 }
 
 export function policy(ctx: OptionsSource): Policy {
@@ -49,6 +51,7 @@ export function policy(ctx: OptionsSource): Policy {
     start: options.start === true,
     agents: options.agents === "any" ? "any" : "same",
     nested: options.nested === true,
+    multiServe: (options.multiServe as { enabled?: unknown } | undefined)?.enabled === true,
     fanout: Number.isFinite(options.fanout) ? Math.max(1, Math.floor(options.fanout as number)) : 10,
   }
 }

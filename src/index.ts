@@ -30,6 +30,8 @@
  *           a build session to make the edits it may not
  *   nested  let a session that was itself started start more (default false)
  *   fanout  maximum sessions_broadcast recipients (default 10)
+ *   multiServe  { "enabled": true } — show which OpenCode server process runs a
+ *           session, and refuse to message one running elsewhere (default off)
  *   rates   per-session budgets, e.g. { "broadcast": { "limit": 3, "minutes": 2 } }
  *           defaults: send 20/5m, broadcast 3/2m, start 5/10m
  *
@@ -49,8 +51,15 @@ import { ago, basename, model as formatModel, where } from "./lib/format.ts"
 import { chooseModel, type CatalogModel } from "./lib/models.ts"
 import { NAMESPACE, PERMISSION, TOOL, toolID, type ToolName } from "./lib/names.ts"
 import { startedBy, startedMetadata } from "./lib/ownership.ts"
-import { collectPages } from "./lib/paging.ts"
+import { collectPages, type Page } from "./lib/paging.ts"
 import { assertDeliverable, assertReadable, policy } from "./lib/policy.ts"
+import {
+  assertNotElsewhere,
+  connect,
+  describe,
+  type ProcessContext,
+  type Processes,
+} from "./lib/processes.ts"
 import { rateLimit } from "./lib/rate.ts"
 import { render } from "./lib/transcript.ts"
 import type { SenderContext, SessionLike } from "./lib/types.ts"
@@ -72,10 +81,12 @@ interface ToolDraft {
   }): void
 }
 
-interface PluginContext {
+interface PluginContext extends ProcessContext {
   readonly options?: Record<string, unknown>
   readonly tool: { transform: (transform: (draft: ToolDraft) => void) => Promise<void> | void }
-  readonly session: {
+  readonly session: ProcessContext["session"] & {
+    /** Missing from the pinned SDK's types; OpenCode 2.6 provides it. */
+    list?: (input: { limit: number; cursor?: string }) => Promise<Page<SessionLike>>
     create: (input: Record<string, unknown>) => Promise<{ id?: string; data?: { id?: string } }>
     synthetic: (input: Record<string, unknown>) => Promise<unknown>
   }
@@ -241,6 +252,31 @@ async function catalog(directory: string): Promise<CatalogModel[]> {
 const CATALOG_RETRIES = 10
 const CATALOG_RETRY_MS = 400
 
+/** With multiServe on: the other server processes, or why they cannot be asked. */
+type MultiServe = { readonly processes: Processes } | { readonly problem: string }
+
+async function multiServe(ctx: PluginContext): Promise<MultiServe | undefined> {
+  if (!policy(ctx).multiServe) return undefined
+  try {
+    if (!ctx.session.list) throw new Error("this OpenCode version does not let plugins list sessions")
+    return { processes: await connect(ctx) }
+  } catch (error: unknown) {
+    return { problem: (error as { message?: string } | undefined)?.message ?? "unknown error" }
+  }
+}
+
+/** Statuses to check before sending, or undefined with multiServe off. */
+async function routes(serve: MultiServe | undefined, ids: readonly string[]) {
+  if (!serve) return undefined
+  if ("problem" in serve)
+    throw new Error(`multiServe is on but unavailable, so nothing was sent: ${serve.problem}`)
+  return serve.processes.statuses(ids)
+}
+
+const UNROUTED =
+  "No other OpenCode process reported running it, so its turn runs in this one, even if the session " +
+  "is open in another IDE."
+
 /** The parts of a delivery report that differ by timing and reply expectation. */
 function delivered(interrupt: boolean, mode: ExpectsReply) {
   return [
@@ -256,6 +292,7 @@ function delivered(interrupt: boolean, mode: ExpectsReply) {
 export default {
   id: "opencode-sessions",
   setup: async (ctx: PluginContext) => {
+    const serve = await multiServe(ctx)
     const add =
       (
         name: ToolName,
@@ -286,7 +323,19 @@ export default {
           },
         },
         execute: async (input: { all?: boolean }, context: SenderContext) => {
-          const [self, all, now] = await Promise.all([caller(context), sessions(), running()])
+          // service.json may describe another process than this one, so with
+          // multiServe on everything is asked in-process instead.
+          const inProcess = serve && "processes" in serve ? serve.processes : undefined
+          const [self, all, now] = inProcess
+            ? await Promise.all([
+                ctx.session.get!({ sessionID: context.sessionID }),
+                collectPages<SessionLike>(
+                  (cursor) => ctx.session.list!({ limit: SESSION_PAGE, ...(cursor ? { cursor } : {}) }),
+                  SESSION_PAGE,
+                ),
+                {} as Record<string, unknown>,
+              ])
+            : await Promise.all([caller(context), sessions(), running()])
 
           const matched = all
             .filter((s: SessionLike) => s.id !== self.id)
@@ -306,9 +355,10 @@ export default {
                 : "No other sessions in this directory. Retry with all=true to search every directory.",
             }
 
+          const statuses = await inProcess?.statuses(peers.map((s) => s.id))
           const lines = peers.map((s: SessionLike) => {
             const tags = [
-              now[s.id] ? "running" : "",
+              statuses ? describe(statuses.get(s.id)) : now[s.id] ? "running" : "",
               s.parentID ? "subagent" : "",
               startedBy(s) === self.id ? "started by you" : "",
               ago(s.time?.updated),
@@ -319,6 +369,8 @@ export default {
           const hidden = matched.length - peers.length
           if (hidden > 0)
             lines.push(`(${hidden} more not shown — the ${SESSION_LIMIT} most recently active are listed)`)
+          if (serve && "problem" in serve)
+            lines.push(`(multiServe is on but unavailable, so only one process was asked: ${serve.problem})`)
           return { content: lines.join("\n") }
         },
       })(tools)
@@ -410,6 +462,8 @@ export default {
           const mode = expectsReply(input.expects_reply)
           const [self, recipient] = await Promise.all([caller(context), named(input.to)])
           assertDeliverable(ctx, self, recipient)
+          const status = (await routes(serve, [input.to]))?.get(input.to)
+          if (serve) assertNotElsewhere(input.to, status)
           rateLimit(ctx, "send", context.sessionID)
           const from = basename(self.location?.directory ?? "")
 
@@ -423,7 +477,10 @@ export default {
           })
 
           return {
-            content: `Sent to ${input.to} [${where(recipient)}]. ${delivered(interrupt, mode)}`,
+            content: [
+              `Sent to ${input.to} [${where(recipient)}]. ${delivered(interrupt, mode)}`,
+              ...(status?.kind === "unknown" ? [UNROUTED] : []),
+            ].join(" "),
           }
         },
       })(tools)
@@ -497,6 +554,10 @@ export default {
               `${BROADCAST} would reach ${targets.length} sessions, above the configured fanout limit of ${limit}`,
             )
 
+          const statuses = await routes(
+            serve,
+            targets.filter((t) => !t.missing).map((t) => t.id),
+          )
           rateLimit(ctx, "broadcast", context.sessionID)
           const from = basename(self.location?.directory ?? "")
           const results = await Promise.all(
@@ -504,6 +565,7 @@ export default {
               if (target.missing) return `${target.id} — no such session`
               try {
                 assertDeliverable(ctx, self, target)
+                if (statuses) assertNotElsewhere(target.id, statuses.get(target.id))
                 await ctx.session.synthetic({
                   sessionID: target.id,
                   description: `Broadcast from ${from}/${context.agent}`,
@@ -524,6 +586,7 @@ export default {
               `Broadcast to ${targets.length} session(s):`,
               ...results,
               delivered(interrupt, mode),
+              ...(serve ? ["Sessions not already running get their turn in this OpenCode process."] : []),
             ].join("\n"),
           }
         },
@@ -725,5 +788,7 @@ export default {
         },
       })(tools)
     })
+
+    return serve && "processes" in serve ? () => serve.processes.close() : undefined
   },
 }

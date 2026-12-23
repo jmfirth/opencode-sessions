@@ -9,7 +9,14 @@ const far: SessionLike = { id: "ses_far", location: { directory: "/w/two" } }
 
 describe("policy", () => {
   it("defaults to same-directory, fanout 10, session start disabled, same agent, no nesting", () => {
-    const defaults = { accept: "same-directory", start: false, agents: "same", nested: false, fanout: 10 }
+    const defaults = {
+      accept: "same-directory",
+      start: false,
+      agents: "same",
+      nested: false,
+      fanout: 10,
+      multiServe: false,
+    }
     expect(policy({})).toEqual(defaults)
     expect(policy({ options: {} })).toEqual(defaults)
   })
@@ -22,6 +29,7 @@ describe("policy", () => {
     expect(policy({ options: { agents: "all", nested: "yes" } })).toMatchObject({
       agents: "same",
       nested: false,
+      multiServe: false,
     })
   })
 
